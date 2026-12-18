@@ -1,10 +1,15 @@
 import { afterAll, beforeAll } from "bun:test";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import postgres from "postgres";
-import { createExequaturSchema } from "../src/schema/index.js";
-import { registerPostgresSecurityGate } from "../src/testing/index.js";
 
-const schema = createExequaturSchema();
+import { createExequaturSchema } from "../src/schema/index.js";
+import {
+  registerPostgresSecurityGate,
+  type GatePayload,
+  type GateProjection,
+} from "../src/testing/index.js";
+
+const schema = createExequaturSchema<GatePayload, GateProjection>();
 const VIEWER_PASSWORD = "exequatur_viewer_password";
 
 let container: StartedPostgreSqlContainer | undefined;
@@ -19,7 +24,6 @@ beforeAll(async () => {
   try {
     await adminSql.unsafe(schema.generateTablesDdl());
     await adminSql.unsafe(schema.generateSecurityDdl());
-    // Set password on the viewer role so viewerUrl can authenticate directly as public_viewer
     await adminSql.unsafe(
       `ALTER ROLE ${schema.config.viewerRole} WITH LOGIN PASSWORD '${VIEWER_PASSWORD}'`,
     );
@@ -40,7 +44,6 @@ afterAll(async () => {
 });
 
 registerPostgresSecurityGate({
-  adminUrl: () => adminUrl,
-  viewerUrl: () => viewerUrl,
   schema,
+  getConnectionInfo: () => ({ adminUrl, viewerUrl }),
 });

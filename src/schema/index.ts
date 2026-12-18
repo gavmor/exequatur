@@ -10,15 +10,19 @@ import {
   unique,
 } from "drizzle-orm/pg-core";
 
-import {
-  assertPgIdent,
-  buildSecurityDdl,
-  buildTablesDdl,
-  type ResolvedSchemaConfig,
-} from "./ddl.js";
+import { buildSecurityDdl, buildTablesDdl, type ResolvedSchemaConfig } from "./ddl.js";
 
+export {
+  DependencyIdSchema,
+  DependencyVersionIdSchema,
+  LinkIdSchema,
+  OwnerIdSchema,
+  PublicationIdSchema,
+  ResourceIdSchema,
+  TokenHashSchema,
+  VersionIdSchema,
+} from "../types.js";
 export type {
-  Brand,
   DependencyId,
   DependencyVersionId,
   ExequaturError,
@@ -29,12 +33,7 @@ export type {
   TokenHash,
   VersionId,
 } from "../types.js";
-export {
-  assertPgIdent,
-  buildSecurityDdl,
-  buildTablesDdl,
-  type ResolvedSchemaConfig,
-} from "./ddl.js";
+export { buildSecurityDdl, buildTablesDdl, type ResolvedSchemaConfig } from "./ddl.js";
 
 export interface ExequaturSchemaConfig {
   entitlementSchema?: string;
@@ -47,16 +46,10 @@ export function createExequaturSchema<TPayload = unknown, TProjection = unknown>
   config: ExequaturSchemaConfig = {},
 ) {
   const resolved: ResolvedSchemaConfig = {
-    entitlementSchema: assertPgIdent(
-      config.entitlementSchema ?? "entitlement",
-      "entitlementSchema",
-    ),
-    publicationSchema: assertPgIdent(
-      config.publicationSchema ?? "publication",
-      "publicationSchema",
-    ),
-    definerRole: assertPgIdent(config.definerRole ?? "public_read_definer", "definerRole"),
-    viewerRole: assertPgIdent(config.viewerRole ?? "public_viewer", "viewerRole"),
+    entitlementSchema: config.entitlementSchema ?? "entitlement",
+    publicationSchema: config.publicationSchema ?? "publication",
+    definerRole: config.definerRole ?? "public_read_definer",
+    viewerRole: config.viewerRole ?? "public_viewer",
   };
 
   const entitlement = pgSchema(resolved.entitlementSchema);

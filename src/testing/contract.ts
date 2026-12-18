@@ -15,7 +15,7 @@ import type {
   VersionId,
 } from "../types.js";
 import { createExequaturWriter, type ExequaturWriter, type PgDbOrTx } from "../writer/index.js";
-import type { GatePayload, GateProjection } from "./security-gate.js";
+import { GateProjectionSchema, type GatePayload, type GateProjection } from "./security-gate.js";
 
 export interface ContractSuiteOptions {
   schema: ExequaturSchema<GatePayload, GateProjection>;
@@ -104,7 +104,7 @@ export function registerContractSuite(opts: ContractSuiteOptions): void {
 
   const writer = createExequaturWriter<GatePayload, GateProjection>({
     schema,
-    project: (payload) => ({ title: payload.title }),
+    projectionSchema: GateProjectionSchema,
     allowVersionRollback,
   });
   const reader = createExequaturReader<GateProjection>(schema);

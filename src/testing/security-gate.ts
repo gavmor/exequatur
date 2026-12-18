@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
+import { PostgresError } from "pg-error-enum";
 import postgres from "postgres";
+import { z } from "zod";
 
 import { createExequaturReader } from "../reader/index.js";
 import type { ExequaturSchema } from "../schema/index.js";
@@ -21,9 +23,11 @@ export interface GatePayload {
   provenance: { internalAuthorEmail: string; secretNotes: string };
 }
 
-export interface GateProjection {
-  title: string;
-}
+export const GateProjectionSchema = z.object({
+  title: z.string(),
+});
+
+export type GateProjection = z.infer<typeof GateProjectionSchema>;
 
 export interface PostgresSecurityGateOptions {
   /** Resolves connection URIs (e.g. from @testcontainers/postgresql or CI Postgres). */
@@ -90,7 +94,7 @@ export function registerPostgresSecurityGate(opts: PostgresSecurityGateOptions):
 
   const writer = createExequaturWriter<GatePayload, GateProjection>({
     schema,
-    project: (payload) => ({ title: payload.title }),
+    projectionSchema: GateProjectionSchema,
   });
   const reader = createExequaturReader<GateProjection>(schema);
 
@@ -231,7 +235,7 @@ export function registerPostgresSecurityGate(opts: PostgresSecurityGateOptions):
         } catch (err) {
           caught = err;
         }
-        expect(getPgErrorCode(caught)).toBe("42501");
+        expect(getPgErrorCode(caught)).toBe(PostgresError.INSUFFICIENT_PRIVILEGE);
       }
 
       const [role] = await adminSql<
@@ -366,7 +370,7 @@ export function registerPostgresSecurityGate(opts: PostgresSecurityGateOptions):
       } catch (err) {
         fkErr = err;
       }
-      expect(getPgErrorCode(fkErr)).toBe("23503");
+      expect(getPgErrorCode(fkErr)).toBe(PostgresError.FOREIGN_KEY_VIOLATION);
 
       // Isolated fault fixture: hide entitlement row from NOBYPASSRLS definer while ref remains visible
       try {
@@ -452,7 +456,7 @@ export function registerPostgresSecurityGate(opts: PostgresSecurityGateOptions):
         sameResourceErr = err;
       }
       expect(sameResourceUpdateRan).toBe(true);
-      expect(getPgErrorCode(sameResourceErr)).toBe("23503");
+      expect(getPgErrorCode(sameResourceErr)).toBe(PostgresError.FOREIGN_KEY_VIOLATION);
 
       // B. Different-resource cross-link pointer: UPDATE succeeds in-txn, COMMIT fails with 23503
       let diffResourceUpdateRan = false;
@@ -468,7 +472,7 @@ export function registerPostgresSecurityGate(opts: PostgresSecurityGateOptions):
         diffResourceErr = err;
       }
       expect(diffResourceUpdateRan).toBe(true);
-      expect(getPgErrorCode(diffResourceErr)).toBe("23503");
+      expect(getPgErrorCode(diffResourceErr)).toBe(PostgresError.FOREIGN_KEY_VIOLATION);
 
       // C. Cross-resource publication insert: immediate FK failure (23503)
       let crossResourcePubErr: unknown;
@@ -480,7 +484,7 @@ export function registerPostgresSecurityGate(opts: PostgresSecurityGateOptions):
       } catch (err) {
         crossResourcePubErr = err;
       }
-      expect(getPgErrorCode(crossResourcePubErr)).toBe("23503");
+      expect(getPgErrorCode(crossResourcePubErr)).toBe(PostgresError.FOREIGN_KEY_VIOLATION);
     });
 
     // -----------------------------------------------------------------------

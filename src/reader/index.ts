@@ -2,12 +2,16 @@ import { sql } from "drizzle-orm";
 import type { PgDatabase } from "drizzle-orm/pg-core";
 
 import type { ExequaturSchema } from "../schema/index.js";
-import type { Brand, TokenHash } from "../types.js";
+import type { TokenHash } from "../types.js";
 
-export type { Brand, TokenHash };
+export type { TokenHash };
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type PgViewerExecutor = Pick<PgDatabase<any, any, any>, "execute">;
+
+export type ExequaturReaderInput<TProjection> =
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  Pick<ExequaturSchema<any, TProjection>, "config"> | { readonly publicationSchema?: string };
 
 function extractRows<TRow>(result: unknown): TRow[] {
   if (Array.isArray(result)) {
@@ -24,11 +28,10 @@ function extractRows<TRow>(result: unknown): TRow[] {
   return [];
 }
 
-export function createExequaturReader<TProjection>(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  schema: Pick<ExequaturSchema<any, TProjection>, "config">,
-) {
-  const pubSchema = sql.identifier(schema.config.publicationSchema);
+export function createExequaturReader<TProjection>(input: ExequaturReaderInput<TProjection> = {}) {
+  const publicationSchema =
+    "config" in input ? input.config.publicationSchema : (input.publicationSchema ?? "publication");
+  const pubSchema = sql.identifier(publicationSchema);
 
   return {
     async getPublicProjection(

@@ -1,11 +1,4 @@
-const PG_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
-
-export function assertPgIdent(value: string, label: string): string {
-  if (!PG_IDENT_RE.test(value)) {
-    throw new Error(`Invalid PostgreSQL identifier for ${label}: "${value}"`);
-  }
-  return value;
-}
+import format from "pg-format";
 
 export interface ResolvedSchemaConfig {
   entitlementSchema: string;
@@ -20,8 +13,8 @@ export interface ResolvedSchemaConfig {
  * standalone bootstrapping and tests.
  */
 export function buildTablesDdl(cfg: ResolvedSchemaConfig): string {
-  const ent = assertPgIdent(cfg.entitlementSchema, "entitlementSchema");
-  const pub = assertPgIdent(cfg.publicationSchema, "publicationSchema");
+  const ent = format.ident(cfg.entitlementSchema);
+  const pub = format.ident(cfg.publicationSchema);
 
   return `
 CREATE SCHEMA IF NOT EXISTS ${ent};
@@ -88,21 +81,25 @@ CREATE TABLE IF NOT EXISTS ${pub}.publications (
 }
 
 export function buildSecurityDdl(cfg: ResolvedSchemaConfig): string {
-  const ent = assertPgIdent(cfg.entitlementSchema, "entitlementSchema");
-  const pub = assertPgIdent(cfg.publicationSchema, "publicationSchema");
-  const definer = assertPgIdent(cfg.definerRole, "definerRole");
-  const viewer = assertPgIdent(cfg.viewerRole, "viewerRole");
+  const ent = format.ident(cfg.entitlementSchema);
+  const pub = format.ident(cfg.publicationSchema);
+  const definer = format.ident(cfg.definerRole);
+  const viewer = format.ident(cfg.viewerRole);
+
+  const pubLit = format.literal(cfg.publicationSchema);
+  const definerLit = format.literal(cfg.definerRole);
+  const viewerLit = format.literal(cfg.viewerRole);
 
   return `
 -- 1. Roles (idempotent, least privilege, no RLS bypass, no inheritance)
 DO $$
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${definer}') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ${definerLit}) THEN
     CREATE ROLE ${definer}
       NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
   END IF;
 
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${viewer}') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ${viewerLit}) THEN
     CREATE ROLE ${viewer}
       LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
   END IF;
@@ -116,7 +113,7 @@ BEGIN
     SELECT 1
     FROM pg_constraint
     WHERE conname = 'public_links_current_pub_fk'
-      AND connamespace = '${pub}'::regnamespace
+      AND connamespace = (SELECT oid FROM pg_namespace WHERE nspname = ${pubLit})
   ) THEN
     ALTER TABLE ${pub}.public_links
       ADD CONSTRAINT public_links_current_pub_fk

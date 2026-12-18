@@ -1,9 +1,9 @@
 import { and, eq, sql } from "drizzle-orm";
 import { errAsync, type ResultAsync } from "neverthrow";
+import type { z } from "zod";
 
 import type { ExequaturSchema } from "../schema/index.js";
 import type {
-  Brand,
   DependencyId,
   DependencyVersionId,
   ExequaturError,
@@ -23,8 +23,17 @@ import {
   type PgDbOrTx,
 } from "./lock.js";
 
+export {
+  DependencyIdSchema,
+  DependencyVersionIdSchema,
+  LinkIdSchema,
+  OwnerIdSchema,
+  PublicationIdSchema,
+  ResourceIdSchema,
+  TokenHashSchema,
+  VersionIdSchema,
+} from "../types.js";
 export type {
-  Brand,
   DependencyId,
   DependencyVersionId,
   ExequaturError,
@@ -46,8 +55,11 @@ export {
 
 export interface ExequaturWriterConfig<TPayload, TProjection> {
   schema: ExequaturSchema<TPayload, TProjection>;
-  /** Pure host-supplied sanitizer: produces the allowlisted public projection. */
-  project: (payload: TPayload) => TProjection;
+  /**
+   * Zod allowlist schema producing the sanitized public projection.
+   * `z.object(...)` strips unknown/private keys by default, preventing accidental `...rest` leaks.
+   */
+  projectionSchema: z.ZodType<TProjection>;
   /** Opt-in: omit or set false to disable explicit older-version rollbacks. */
   allowVersionRollback?: boolean;
 }
@@ -55,7 +67,7 @@ export interface ExequaturWriterConfig<TPayload, TProjection> {
 export function createExequaturWriter<TPayload, TProjection>(
   config: ExequaturWriterConfig<TPayload, TProjection>,
 ) {
-  const { schema, project, allowVersionRollback = false } = config;
+  const { schema, projectionSchema, allowVersionRollback = false } = config;
   const {
     dependencyVersions,
     publications,
@@ -133,6 +145,7 @@ export function createExequaturWriter<TPayload, TProjection>(
       },
     ): ResultAsync<{ versionId: VersionId; createdAt: Date }, ExequaturError> {
       const uniqueDepIds = [...new Set(input.dependencyVersionIds)];
+      const publicProjection = projectionSchema.parse(input.payload);
 
       return runTransaction(db, async (tx) => {
         const resource = await lockActiveResource(tx, schema, {
@@ -146,8 +159,6 @@ export function createExequaturWriter<TPayload, TProjection>(
             reason: "stale_head",
           });
         }
-
-        const publicProjection = project(input.payload);
 
         const [inserted] = await tx
           .insert(resourceVersions)

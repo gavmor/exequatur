@@ -41,10 +41,15 @@ const securityDdl = exequaturSchema.generateSecurityDdl();
 
 ```ts
 import { createExequaturWriter } from "@gavmor/exequatur/writer";
+import { z } from "zod";
+
+const PublicProjectionSchema = z.object({
+  title: z.string(),
+});
 
 export const writer = createExequaturWriter({
   schema: exequaturSchema,
-  project: (payload) => ({ title: payload.title }),
+  projectionSchema: PublicProjectionSchema,
   allowVersionRollback: false,
 });
 ```
@@ -54,8 +59,9 @@ export const writer = createExequaturWriter({
 ```ts
 import { createExequaturReader } from "@gavmor/exequatur/reader";
 
+// No `./schema` import needed in public-read Workers
 export const reader = createExequaturReader<PublicProjection>({
-  config: { publicationSchema: "publication" },
+  publicationSchema: "publication",
 });
 
 const projection = await reader.getPublicProjection(viewerDb, tokenHash);

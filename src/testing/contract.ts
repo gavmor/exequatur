@@ -1,10 +1,12 @@
-import { describe, expect, test } from "bun:test";
-import { asc, eq, sql } from "drizzle-orm";
-import type { ExequaturReader, PgViewerExecutor } from "../reader/index.js";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { eq, sql } from "drizzle-orm";
+import * as fc from "fast-check";
+
+import { createExequaturReader, type ExequaturReader } from "../reader/index.js";
 import type { ExequaturSchema } from "../schema/index.js";
 import type {
-  DependencyId,
   DependencyVersionId,
+  ExequaturError,
   LinkId,
   OwnerId,
   PublicationId,
@@ -12,72 +14,102 @@ import type {
   TokenHash,
   VersionId,
 } from "../types.js";
-import type { ExequaturWriter, PgDbOrTx } from "../writer/index.js";
+import { createExequaturWriter, type ExequaturWriter, type PgDbOrTx } from "../writer/index.js";
+import type { GatePayload, GateProjection } from "./security-gate.js";
 
-export interface ContractSuitePayloadContext {
-  readonly label: string;
-  readonly privateSecret: string;
-}
-
-export interface ContractSuiteOptions<TPayload = unknown, TProjection = unknown> {
-  /** Factory returning a fresh, migrated PostgreSQL/PGlite Drizzle instance per test. */
-  createDb: () => Promise<PgDbOrTx & PgViewerExecutor>;
-  /** Optional cleanup hook called after each test. */
-  closeDb?: (db: PgDbOrTx & PgViewerExecutor) => Promise<void>;
-  /** Configured writer under test. */
-  writer: ExequaturWriter<TPayload, TProjection>;
-  /** Configured reader under test. */
-  reader: ExequaturReader<TProjection>;
-  /** Optional schema override (defaults to `writer.schema`). */
-  schema?: ExequaturSchema<TPayload, TProjection>;
-  /** Set `true` when `writer` was created with `allowVersionRollback: true` (enables Case 7.12). */
+export interface ContractSuiteOptions {
+  schema: ExequaturSchema<GatePayload, GateProjection>;
+  /** Returns a fresh migrated PGlite Drizzle instance per test. */
+  createDb: () => Promise<{
+    db: PgDbOrTx;
+    close: () => Promise<void>;
+  }>;
+  /** Set true if the host product ships explicit older-version rollback (Case 7.12). */
   allowVersionRollback?: boolean;
-  /** Optional fixture payload builder for host-specific `project()` verification. */
-  makePayload?: (ctx: ContractSuitePayloadContext) => TPayload;
-  /** Optional assertion verifying that private metadata was stripped from the projection. */
-  assertProjectionSanitized?: (projection: TProjection, ctx: ContractSuitePayloadContext) => void;
-  /** Optional host HTTP adapter to verify `404` / `Cache-Control: no-store` / uniform JSON body. */
-  fetchPublicLink?: (db: PgDbOrTx & PgViewerExecutor, tokenHash: TokenHash) => Promise<Response>;
+  /** Optional host HTTP route adapter (e.g. Hono `app.request('/p/' + token)`). */
+  fetchPublicResponse?: (db: PgDbOrTx, token: string) => Promise<Response>;
+  /** Number of fast-check stateful sequences to execute (default: 40). */
+  fuzzRuns?: number;
   /** Optional suite title. */
   suiteName?: string;
 }
 
-const owner = (s: string) => s as OwnerId;
-const res = (s: string) => s as ResourceId;
-const ver = (s: string) => s as VersionId;
-const dep = (s: string) => s as DependencyId;
-const depVer = (s: string) => s as DependencyVersionId;
-const link = (s: string) => s as LinkId;
-const pub = (s: string) => s as PublicationId;
-const tok = (s: string) => s as TokenHash;
+export async function hashToken(token: string): Promise<TokenHash> {
+  const bytes = new TextEncoder().encode(token);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join(
+    "",
+  ) as TokenHash;
+}
 
-const OWNER_A = owner("owner-a");
-const OWNER_B = owner("owner-b");
-const OWNER_C = owner("owner-c");
-
-function defaultMakePayload(ctx: ContractSuitePayloadContext): unknown {
-  return {
-    label: ctx.label,
-    privateProvenance: ctx.privateSecret,
+function defaultPublicHandler(
+  reader: ExequaturReader<GateProjection>,
+): (db: PgDbOrTx, token: string) => Promise<Response> {
+  return async (db, token) => {
+    const projection = await reader.getPublicProjection(db, await hashToken(token));
+    if (!projection) {
+      return new Response(JSON.stringify({ error: "not_found" }), {
+        status: 404,
+        headers: {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+        },
+      });
+    }
+    return new Response(JSON.stringify(projection), {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "cache-control": "no-store",
+      },
+    });
   };
 }
 
-function defaultAssertProjectionSanitized(
-  projection: unknown,
-  ctx: ContractSuitePayloadContext,
-): void {
-  const serialized = JSON.stringify(projection);
-  expect(serialized).toContain(ctx.label);
-  expect(serialized).not.toContain(ctx.privateSecret);
+function makePayload(title: string, secret = "internal-only"): GatePayload {
+  return {
+    title,
+    provenance: {
+      internalAuthorEmail: "author@example.com",
+      secretNotes: secret,
+    },
+  };
+}
+
+function assertErrEquals(
+  result: { isErr(): boolean; error?: ExequaturError },
+  expected: ExequaturError,
+) {
+  expect(result.isErr()).toBe(true);
+  if (result.isErr()) {
+    expect(result.error).toEqual(expected);
+  }
+}
+
+async function expectUniformNotFound(response: Response): Promise<void> {
+  expect(response.status).toBe(404);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  const body: unknown = await response.json();
+  expect(body).toEqual({ error: "not_found" });
+  expect(Object.keys(body as Record<string, unknown>)).toEqual(["error"]);
 }
 
 /**
- * Registers the reusable PGlite/domain contract suite (Cases 7.01–7.14).
+ * Registers the reusable PGlite contract suite (Cases 7.01–7.14) plus a
+ * `fast-check` stateful property-based invariant test.
  */
-export function registerContractSuite<TPayload = unknown, TProjection = unknown>(
-  opts: ContractSuiteOptions<TPayload, TProjection>,
-): void {
-  const schema = opts.schema ?? opts.writer.schema;
+export function registerContractSuite(opts: ContractSuiteOptions): void {
+  const { schema, createDb, allowVersionRollback = true, fuzzRuns = 40 } = opts;
+  const { entitlementSchema: ent, publicationSchema: pub } = schema.config;
+
+  const writer = createExequaturWriter<GatePayload, GateProjection>({
+    schema,
+    project: (payload) => ({ title: payload.title }),
+    allowVersionRollback,
+  });
+  const reader = createExequaturReader<GateProjection>(schema);
+  const fetchPublic = opts.fetchPublicResponse ?? defaultPublicHandler(reader);
+
   const {
     dependencyVersions,
     publications,
@@ -86,1017 +118,1450 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
     resourceVersions,
     versionDependencyRefs,
   } = schema.tables;
-  const makePayload = (opts.makePayload ?? defaultMakePayload) as (
-    ctx: ContractSuitePayloadContext,
-  ) => TPayload;
-  const assertProjectionSanitized = (opts.assertProjectionSanitized ??
-    defaultAssertProjectionSanitized) as (
-    projection: TProjection,
-    ctx: ContractSuitePayloadContext,
-  ) => void;
-
-  async function withDb(fn: (db: PgDbOrTx & PgViewerExecutor) => Promise<void>): Promise<void> {
-    const db = await opts.createDb();
-    try {
-      await fn(db);
-    } finally {
-      if (opts.closeDb) {
-        await opts.closeDb(db);
-      }
-    }
-  }
-
-  async function seedDependencyVersion(
-    db: PgDbOrTx,
-    input: {
-      id: DependencyVersionId;
-      dependencyId: DependencyId;
-      ownerId: OwnerId;
-      redistributionEnabled?: boolean;
-    },
-  ): Promise<void> {
-    await db.insert(dependencyVersions).values({
-      id: input.id,
-      dependencyId: input.dependencyId,
-      ownerId: input.ownerId,
-      ...(input.redistributionEnabled !== undefined
-        ? { redistributionEnabled: input.redistributionEnabled }
-        : {}),
-    });
-  }
-
-  async function seedResource(
-    db: PgDbOrTx,
-    input: { id: ResourceId; ownerId: OwnerId; name?: string },
-  ): Promise<VersionId> {
-    const initVersionId = ver(`${input.id}:init`);
-    await db.insert(resources).values({
-      id: input.id,
-      ownerId: input.ownerId,
-      name: input.name ?? input.id,
-      headVersionId: initVersionId,
-    });
-    await db.insert(resourceVersions).values({
-      id: initVersionId,
-      resourceId: input.id,
-      payload: makePayload({ label: "init", privateSecret: "init-secret" }),
-      publicProjection: {} as TProjection,
-    });
-    return initVersionId;
-  }
-
-  async function softDeleteResource(db: PgDbOrTx, resourceId: ResourceId): Promise<void> {
-    await db
-      .update(resources)
-      .set({ deletedAt: sql`now()` })
-      .where(eq(resources.id, resourceId));
-  }
-
-  async function assertHttpNotFound(
-    db: PgDbOrTx & PgViewerExecutor,
-    tokenHash: TokenHash,
-  ): Promise<void> {
-    if (!opts.fetchPublicLink) {
-      return;
-    }
-    const response = await opts.fetchPublicLink(db, tokenHash);
-    expect(response.status).toBe(404);
-    expect(response.headers.get("cache-control")).toBe("no-store");
-    const body = await response.json();
-    expect(body).toEqual({ error: "not_found" });
-  }
 
   describe(opts.suiteName ?? "@gavmor/exequatur contract suite (Cases 7.01–7.14)", () => {
-    test("7.01: enabling dependency V1 leaves new V2 disabled by default", async () => {
-      await withDb(async (db) => {
-        await seedDependencyVersion(db, {
-          id: depVer("dep-v1"),
-          dependencyId: dep("dep-1"),
-          ownerId: OWNER_B,
-        });
+    let db: PgDbOrTx;
+    let closeDb: () => Promise<void>;
 
-        const enableV1 = await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_B,
-          dependencyVersionId: depVer("dep-v1"),
-          enabled: true,
-        });
-        expect(enableV1.isOk()).toBe(true);
-
-        // Save V2 under the same dependencyId (defaults to redistributionEnabled = false)
-        await seedDependencyVersion(db, {
-          id: depVer("dep-v2"),
-          dependencyId: dep("dep-1"),
-          ownerId: OWNER_B,
-        });
-
-        const init1 = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
-        const saveRes1 = await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          expectedHeadVersionId: init1,
-          newVersionId: ver("res-1-v1"),
-          payload: makePayload({ label: "uses-v1", privateSecret: "sec-1" }),
-          dependencyVersionIds: [depVer("dep-v1")],
-        });
-        expect(saveRes1.isOk()).toBe(true);
-
-        const init2 = await seedResource(db, { id: res("res-2"), ownerId: OWNER_A });
-        const saveRes2 = await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-2"),
-          expectedHeadVersionId: init2,
-          newVersionId: ver("res-2-v1"),
-          payload: makePayload({ label: "uses-v2", privateSecret: "sec-2" }),
-          dependencyVersionIds: [depVer("dep-v2")],
-        });
-        expect(saveRes2.isOk()).toBe(true);
-
-        const pubRes1 = await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          linkId: link("link-1"),
-          publicationId: pub("pub-1"),
-          tokenHash: tok("tok-1"),
-          expectedHeadVersionId: ver("res-1-v1"),
-        });
-        expect(pubRes1.isOk()).toBe(true);
-
-        const read1 = await opts.reader.getPublicProjection(db, tok("tok-1"));
-        expect(read1).not.toBeNull();
-
-        const pubRes2 = await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-2"),
-          linkId: link("link-2"),
-          publicationId: pub("pub-2"),
-          tokenHash: tok("tok-2"),
-          expectedHeadVersionId: ver("res-2-v1"),
-        });
-        expect(pubRes2.isErr()).toBe(true);
-        if (pubRes2.isErr()) {
-          expect(pubRes2.error).toEqual({
-            type: "entitlement_denied",
-            dependencyVersionIds: [depVer("dep-v2")],
-          });
-        }
-      });
+    beforeEach(async () => {
+      const handle = await createDb();
+      db = handle.db;
+      closeDb = handle.close;
     });
 
-    test("7.02: publishing requires all third-party dependencies enabled; disabling either blocks reads", async () => {
-      await withDb(async (db) => {
-        await seedDependencyVersion(db, {
-          id: depVer("dep-b1"),
-          dependencyId: dep("dep-b"),
-          ownerId: OWNER_B,
-          redistributionEnabled: true,
-        });
-        await seedDependencyVersion(db, {
-          id: depVer("dep-c1"),
-          dependencyId: dep("dep-c"),
-          ownerId: OWNER_C,
-          redistributionEnabled: false,
-        });
-
-        const init = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
-        await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          expectedHeadVersionId: init,
-          newVersionId: ver("v1"),
-          payload: makePayload({ label: "two-deps", privateSecret: "sec" }),
-          dependencyVersionIds: [depVer("dep-b1"), depVer("dep-c1")],
-        });
-
-        const denied = await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          linkId: link("link-1"),
-          publicationId: pub("pub-1"),
-          tokenHash: tok("tok-1"),
-          expectedHeadVersionId: ver("v1"),
-        });
-        expect(denied.isErr()).toBe(true);
-        if (denied.isErr()) {
-          expect(denied.error).toEqual({
-            type: "entitlement_denied",
-            dependencyVersionIds: [depVer("dep-c1")],
-          });
-        }
-
-        // Enable second dependency -> publish succeeds
-        await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_C,
-          dependencyVersionId: depVer("dep-c1"),
-          enabled: true,
-        });
-
-        const allowed = await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          linkId: link("link-1"),
-          publicationId: pub("pub-1"),
-          tokenHash: tok("tok-1"),
-          expectedHeadVersionId: ver("v1"),
-        });
-        expect(allowed.isOk()).toBe(true);
-        expect(await opts.reader.getPublicProjection(db, tok("tok-1"))).not.toBeNull();
-
-        // Disable first dependency -> read blocked
-        await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_B,
-          dependencyVersionId: depVer("dep-b1"),
-          enabled: false,
-        });
-        expect(await opts.reader.getPublicProjection(db, tok("tok-1"))).toBeNull();
-
-        // Re-enable first, disable second -> read still blocked
-        await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_B,
-          dependencyVersionId: depVer("dep-b1"),
-          enabled: true,
-        });
-        expect(await opts.reader.getPublicProjection(db, tok("tok-1"))).not.toBeNull();
-
-        await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_C,
-          dependencyVersionId: depVer("dep-c1"),
-          enabled: false,
-        });
-        expect(await opts.reader.getPublicProjection(db, tok("tok-1"))).toBeNull();
-      });
+    afterEach(async () => {
+      await closeDb();
     });
 
-    test("7.03: owner exemption applies only to author's own dependency, not third-party ones", async () => {
-      await withDb(async (db) => {
-        await seedDependencyVersion(db, {
-          id: depVer("own-disabled"),
-          dependencyId: dep("dep-own"),
-          ownerId: OWNER_A,
-          redistributionEnabled: false,
-        });
-        await seedDependencyVersion(db, {
-          id: depVer("third-party-enabled"),
-          dependencyId: dep("dep-third"),
-          ownerId: OWNER_B,
-          redistributionEnabled: true,
-        });
-
-        const init = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
-        await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          expectedHeadVersionId: init,
-          newVersionId: ver("v1"),
-          payload: makePayload({ label: "mixed-owners", privateSecret: "sec" }),
-          dependencyVersionIds: [depVer("own-disabled"), depVer("third-party-enabled")],
-        });
-
-        const published = await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          linkId: link("link-1"),
-          publicationId: pub("pub-1"),
-          tokenHash: tok("tok-1"),
-          expectedHeadVersionId: ver("v1"),
-        });
-        expect(published.isOk()).toBe(true);
-        expect(await opts.reader.getPublicProjection(db, tok("tok-1"))).not.toBeNull();
-
-        await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_B,
-          dependencyVersionId: depVer("third-party-enabled"),
-          enabled: false,
-        });
-        expect(await opts.reader.getPublicProjection(db, tok("tok-1"))).toBeNull();
+    async function seedDep(input: {
+      id: string;
+      dependencyId?: string;
+      ownerId: string;
+      redistributionEnabled?: boolean;
+    }) {
+      await db.insert(dependencyVersions).values({
+        id: input.id,
+        dependencyId: input.dependencyId ?? "dep-default",
+        ownerId: input.ownerId,
+        ...(input.redistributionEnabled !== undefined
+          ? { redistributionEnabled: input.redistributionEnabled }
+          : {}),
       });
+    }
+
+    async function seedResource(input: {
+      id: string;
+      ownerId: string;
+      versionId: string;
+      title?: string;
+      depIds?: string[];
+    }) {
+      const payload = makePayload(input.title ?? input.versionId);
+      await db.insert(resources).values({
+        id: input.id,
+        ownerId: input.ownerId,
+        name: `Resource ${input.id}`,
+        headVersionId: input.versionId,
+      });
+      await db.insert(resourceVersions).values({
+        id: input.versionId,
+        resourceId: input.id,
+        payload,
+        publicProjection: { title: payload.title },
+      });
+      const uniqueDeps = [...new Set(input.depIds ?? [])];
+      if (uniqueDeps.length > 0) {
+        await db.insert(versionDependencyRefs).values(
+          uniqueDeps.map((dependencyVersionId) => ({
+            versionId: input.versionId,
+            dependencyVersionId,
+          })),
+        );
+      }
+    }
+
+    async function publicationIdsForLink(linkId: string): Promise<Set<string>> {
+      const rows = await db
+        .select({ id: publications.id })
+        .from(publications)
+        .where(eq(publications.linkId, linkId));
+      return new Set(rows.map((r) => r.id));
+    }
+
+    // 7.01: Exact-version scoping (V1 enabled does not enable newly saved V2)
+    test("7.01: scopes redistribution to V1 and keeps newly saved V2 disabled by default", async () => {
+      await seedDep({
+        id: "dep-v1",
+        dependencyId: "dep-a",
+        ownerId: "owner-b",
+        redistributionEnabled: false,
+      });
+      const enabledV1 = await writer.setDependencyRedistribution(db, {
+        ownerId: "owner-b" as OwnerId,
+        dependencyVersionId: "dep-v1" as DependencyVersionId,
+        enabled: true,
+      });
+      expect(enabledV1.isOk()).toBe(true);
+
+      // Save V2 under the same dependency with DB default (FALSE)
+      await seedDep({ id: "dep-v2", dependencyId: "dep-a", ownerId: "owner-b" });
+
+      const [v1Row] = await db
+        .select()
+        .from(dependencyVersions)
+        .where(eq(dependencyVersions.id, "dep-v1"));
+      const [v2Row] = await db
+        .select()
+        .from(dependencyVersions)
+        .where(eq(dependencyVersions.id, "dep-v2"));
+      expect(v1Row?.redistributionEnabled).toBe(true);
+      expect(v2Row?.redistributionEnabled).toBe(false);
+
+      await seedResource({
+        id: "res-v1",
+        ownerId: "owner-a",
+        versionId: "res-v1-a",
+        title: "Uses V1",
+        depIds: ["dep-v1"],
+      });
+      await seedResource({
+        id: "res-v2",
+        ownerId: "owner-a",
+        versionId: "res-v2-a",
+        title: "Uses V2",
+        depIds: ["dep-v2"],
+      });
+
+      const pubV1 = await writer.createPublicLink(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-v1" as ResourceId,
+        linkId: "link-v1" as LinkId,
+        publicationId: "pub-v1" as PublicationId,
+        tokenHash: await hashToken("tok-v1"),
+        expectedHeadVersionId: "res-v1-a" as VersionId,
+      });
+      expect(pubV1.isOk()).toBe(true);
+      expect(await reader.getPublicProjection(db, await hashToken("tok-v1"))).toEqual({
+        title: "Uses V1",
+      });
+
+      const pubV2 = await writer.createPublicLink(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-v2" as ResourceId,
+        linkId: "link-v2" as LinkId,
+        publicationId: "pub-v2" as PublicationId,
+        tokenHash: await hashToken("tok-v2"),
+        expectedHeadVersionId: "res-v2-a" as VersionId,
+      });
+      expect(pubV2.isErr()).toBe(true);
+      if (pubV2.isErr()) {
+        expect(pubV2.error).toEqual({
+          type: "entitlement_denied",
+          dependencyVersionIds: ["dep-v2" as DependencyVersionId],
+        });
+      }
+      expect(await reader.getPublicProjection(db, await hashToken("tok-v2"))).toBeNull();
     });
 
-    test("7.04: dependency owner publishes/updates/reads with disabled dep while third-party link is blocked", async () => {
-      await withDb(async (db) => {
-        await seedDependencyVersion(db, {
-          id: depVer("shared-dep"),
-          dependencyId: dep("dep-shared"),
-          ownerId: OWNER_A,
-          redistributionEnabled: true,
-        });
-
-        // Third party (OWNER_B) publishes while enabled
-        const initB = await seedResource(db, { id: res("res-b"), ownerId: OWNER_B });
-        await opts.writer.saveVersion(db, {
-          ownerId: OWNER_B,
-          resourceId: res("res-b"),
-          expectedHeadVersionId: initB,
-          newVersionId: ver("b-v1"),
-          payload: makePayload({ label: "third-party", privateSecret: "sec-b" }),
-          dependencyVersionIds: [depVer("shared-dep")],
-        });
-        const pubB = await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_B,
-          resourceId: res("res-b"),
-          linkId: link("link-b"),
-          publicationId: pub("pub-b1"),
-          tokenHash: tok("tok-b"),
-          expectedHeadVersionId: ver("b-v1"),
-        });
-        expect(pubB.isOk()).toBe(true);
-
-        // OWNER_A disables redistribution on their own dependency
-        await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_A,
-          dependencyVersionId: depVer("shared-dep"),
-          enabled: false,
-        });
-
-        // OWNER_A publishes, updates, and reads their own resource using their disabled dependency
-        const initA = await seedResource(db, { id: res("res-a"), ownerId: OWNER_A });
-        await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-a"),
-          expectedHeadVersionId: initA,
-          newVersionId: ver("a-v1"),
-          payload: makePayload({ label: "owner-v1", privateSecret: "sec-a1" }),
-          dependencyVersionIds: [depVer("shared-dep")],
-        });
-        const pubA1 = await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-a"),
-          linkId: link("link-a"),
-          publicationId: pub("pub-a1"),
-          tokenHash: tok("tok-a"),
-          expectedHeadVersionId: ver("a-v1"),
-        });
-        expect(pubA1.isOk()).toBe(true);
-
-        await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-a"),
-          expectedHeadVersionId: ver("a-v1"),
-          newVersionId: ver("a-v2"),
-          payload: makePayload({ label: "owner-v2", privateSecret: "sec-a2" }),
-          dependencyVersionIds: [depVer("shared-dep")],
-        });
-        const pubA2 = await opts.writer.updatePublicLinkToNewest(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-a"),
-          linkId: link("link-a"),
-          expectedPublicationId: pub("pub-a1"),
-          expectedHeadVersionId: ver("a-v2"),
-          newPublicationId: pub("pub-a2"),
-        });
-        expect(pubA2.isOk()).toBe(true);
-
-        const ownerRead = await opts.reader.getPublicProjection(db, tok("tok-a"));
-        expect(ownerRead).not.toBeNull();
-        assertProjectionSanitized(ownerRead as TProjection, {
-          label: "owner-v2",
-          privateSecret: "sec-a2",
-        });
-
-        // Third-party link cannot be read while disabled
-        expect(await opts.reader.getPublicProjection(db, tok("tok-b"))).toBeNull();
+    // 7.02: Universal quantification across multiple third-party dependencies
+    test("7.02: requires ALL pinned third-party dependencies on publish and read", async () => {
+      await seedDep({
+        id: "dep-a",
+        ownerId: "owner-b",
+        redistributionEnabled: true,
       });
-    });
-
-    test("7.05: resource with no dependencies is unaffected by unrelated entitlement toggles", async () => {
-      await withDb(async (db) => {
-        await seedDependencyVersion(db, {
-          id: depVer("unrelated-dep"),
-          dependencyId: dep("dep-u"),
-          ownerId: OWNER_B,
-          redistributionEnabled: true,
-        });
-
-        const init = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
-        await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          expectedHeadVersionId: init,
-          newVersionId: ver("v1"),
-          payload: makePayload({ label: "no-deps", privateSecret: "sec" }),
-          dependencyVersionIds: [],
-        });
-
-        const published = await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          linkId: link("link-1"),
-          publicationId: pub("pub-1"),
-          tokenHash: tok("tok-1"),
-          expectedHeadVersionId: ver("v1"),
-        });
-        expect(published.isOk()).toBe(true);
-        expect(await opts.reader.getPublicProjection(db, tok("tok-1"))).not.toBeNull();
-
-        await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_B,
-          dependencyVersionId: depVer("unrelated-dep"),
-          enabled: false,
-        });
-        expect(await opts.reader.getPublicProjection(db, tok("tok-1"))).not.toBeNull();
+      await seedDep({
+        id: "dep-b",
+        ownerId: "owner-c",
+        redistributionEnabled: false,
       });
-    });
-
-    test("7.06: repeated dependency version references are deduplicated on save", async () => {
-      await withDb(async (db) => {
-        await seedDependencyVersion(db, {
-          id: depVer("dep-v1"),
-          dependencyId: dep("dep-1"),
-          ownerId: OWNER_B,
-          redistributionEnabled: true,
-        });
-
-        const init = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
-        const saved = await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          expectedHeadVersionId: init,
-          newVersionId: ver("v1"),
-          payload: makePayload({ label: "dedup", privateSecret: "sec" }),
-          dependencyVersionIds: [depVer("dep-v1"), depVer("dep-v1"), depVer("dep-v1")],
-        });
-        expect(saved.isOk()).toBe(true);
-
-        const refs = await db
-          .select()
-          .from(versionDependencyRefs)
-          .where(eq(versionDependencyRefs.versionId, ver("v1")));
-        expect(refs).toEqual([{ versionId: ver("v1"), dependencyVersionId: depVer("dep-v1") }]);
+      await seedResource({
+        id: "res-1",
+        ownerId: "owner-a",
+        versionId: "v1",
+        title: "Two Deps",
+        depIds: ["dep-a", "dep-b"],
       });
-    });
 
-    test("7.07: non-owner cannot change another owner's redistribution setting", async () => {
-      await withDb(async (db) => {
-        await seedDependencyVersion(db, {
-          id: depVer("dep-v1"),
-          dependencyId: dep("dep-1"),
-          ownerId: OWNER_B,
-          redistributionEnabled: false,
-        });
+      const tokenHash = await hashToken("tok-two");
 
-        const refused = await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_A,
-          dependencyVersionId: depVer("dep-v1"),
-          enabled: true,
-        });
-        expect(refused.isErr()).toBe(true);
-        if (refused.isErr()) {
-          expect(refused.error).toEqual({ type: "not_found" });
-        }
-
-        const [row] = await db
-          .select()
-          .from(dependencyVersions)
-          .where(eq(dependencyVersions.id, depVer("dep-v1")));
-        expect(row?.redistributionEnabled).toBe(false);
+      // Refused while one dependency is disabled
+      const blocked = await writer.createPublicLink(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-1" as ResourceId,
+        linkId: "link-1" as LinkId,
+        publicationId: "pub-1" as PublicationId,
+        tokenHash,
+        expectedHeadVersionId: "v1" as VersionId,
       });
-    });
-
-    test("7.08: active link serves before disable, denies after disable, and resumes after re-enable without republishing", async () => {
-      await withDb(async (db) => {
-        await seedDependencyVersion(db, {
-          id: depVer("dep-v1"),
-          dependencyId: dep("dep-1"),
-          ownerId: OWNER_B,
-          redistributionEnabled: true,
+      expect(blocked.isErr()).toBe(true);
+      if (blocked.isErr()) {
+        expect(blocked.error).toEqual({
+          type: "entitlement_denied",
+          dependencyVersionIds: ["dep-b" as DependencyVersionId],
         });
-
-        const init = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
-        await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          expectedHeadVersionId: init,
-          newVersionId: ver("v1"),
-          payload: makePayload({ label: "toggle-cycle", privateSecret: "sec" }),
-          dependencyVersionIds: [depVer("dep-v1")],
-        });
-        await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          linkId: link("link-1"),
-          publicationId: pub("pub-1"),
-          tokenHash: tok("tok-1"),
-          expectedHeadVersionId: ver("v1"),
-        });
-
-        const before = await opts.reader.getPublicProjection(db, tok("tok-1"));
-        expect(before).not.toBeNull();
-
-        await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_B,
-          dependencyVersionId: depVer("dep-v1"),
-          enabled: false,
-        });
-        expect(await opts.reader.getPublicProjection(db, tok("tok-1"))).toBeNull();
-        await assertHttpNotFound(db, tok("tok-1"));
-
-        await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_B,
-          dependencyVersionId: depVer("dep-v1"),
-          enabled: true,
-        });
-        const after = await opts.reader.getPublicProjection(db, tok("tok-1"));
-        expect(after).toEqual(before);
-      });
-    });
-
-    test("7.09: owner can revoke entitlement-blocked links and neither order revives a revoked link", async () => {
-      await withDb(async (db) => {
-        await seedDependencyVersion(db, {
-          id: depVer("dep-v1"),
-          dependencyId: dep("dep-1"),
-          ownerId: OWNER_B,
-          redistributionEnabled: true,
-        });
-
-        // Order A: revoke first, then toggle entitlement off and back on
-        const initA = await seedResource(db, { id: res("res-a"), ownerId: OWNER_A });
-        await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-a"),
-          expectedHeadVersionId: initA,
-          newVersionId: ver("va-1"),
-          payload: makePayload({ label: "order-a", privateSecret: "sec-a" }),
-          dependencyVersionIds: [depVer("dep-v1")],
-        });
-        await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-a"),
-          linkId: link("link-a"),
-          publicationId: pub("pub-a"),
-          tokenHash: tok("tok-a"),
-          expectedHeadVersionId: ver("va-1"),
-        });
-
-        const revA = await opts.writer.revokePublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-a"),
-          linkId: link("link-a"),
-        });
-        expect(revA.isOk()).toBe(true);
-
-        await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_B,
-          dependencyVersionId: depVer("dep-v1"),
-          enabled: false,
-        });
-        await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_B,
-          dependencyVersionId: depVer("dep-v1"),
-          enabled: true,
-        });
-        expect(await opts.reader.getPublicProjection(db, tok("tok-a"))).toBeNull();
-        await assertHttpNotFound(db, tok("tok-a"));
-
-        // Order B: disable entitlement first, then revoke blocked link, then re-enable
-        const initB = await seedResource(db, { id: res("res-b"), ownerId: OWNER_A });
-        await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-b"),
-          expectedHeadVersionId: initB,
-          newVersionId: ver("vb-1"),
-          payload: makePayload({ label: "order-b", privateSecret: "sec-b" }),
-          dependencyVersionIds: [depVer("dep-v1")],
-        });
-        await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-b"),
-          linkId: link("link-b"),
-          publicationId: pub("pub-b"),
-          tokenHash: tok("tok-b"),
-          expectedHeadVersionId: ver("vb-1"),
-        });
-
-        await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_B,
-          dependencyVersionId: depVer("dep-v1"),
-          enabled: false,
-        });
-        expect(await opts.reader.getPublicProjection(db, tok("tok-b"))).toBeNull();
-
-        const revB = await opts.writer.revokePublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-b"),
-          linkId: link("link-b"),
-        });
-        expect(revB.isOk()).toBe(true);
-        if (revB.isOk()) {
-          expect(revB.value.alreadyRevoked).toBe(false);
-        }
-
-        await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_B,
-          dependencyVersionId: depVer("dep-v1"),
-          enabled: true,
-        });
-        expect(await opts.reader.getPublicProjection(db, tok("tok-b"))).toBeNull();
-        await assertHttpNotFound(db, tok("tok-b"));
-      });
-    });
-
-    test("7.10: soft-deleted resource link remains denied even after dependency toggle off and on", async () => {
-      await withDb(async (db) => {
-        await seedDependencyVersion(db, {
-          id: depVer("dep-v1"),
-          dependencyId: dep("dep-1"),
-          ownerId: OWNER_B,
-          redistributionEnabled: true,
-        });
-
-        const init = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
-        await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          expectedHeadVersionId: init,
-          newVersionId: ver("v1"),
-          payload: makePayload({ label: "to-delete", privateSecret: "sec" }),
-          dependencyVersionIds: [depVer("dep-v1")],
-        });
-        await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          linkId: link("link-1"),
-          publicationId: pub("pub-1"),
-          tokenHash: tok("tok-1"),
-          expectedHeadVersionId: ver("v1"),
-        });
-
-        await softDeleteResource(db, res("res-1"));
-
-        await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_B,
-          dependencyVersionId: depVer("dep-v1"),
-          enabled: false,
-        });
-        await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_B,
-          dependencyVersionId: depVer("dep-v1"),
-          enabled: true,
-        });
-
-        expect(await opts.reader.getPublicProjection(db, tok("tok-1"))).toBeNull();
-        await assertHttpNotFound(db, tok("tok-1"));
-      });
-    });
-
-    test("7.11: updating active link to newest version with disabled dependency is refused and preserves prior snapshot", async () => {
-      await withDb(async (db) => {
-        await seedDependencyVersion(db, {
-          id: depVer("dep-enabled"),
-          dependencyId: dep("dep-1"),
-          ownerId: OWNER_B,
-          redistributionEnabled: true,
-        });
-        await seedDependencyVersion(db, {
-          id: depVer("dep-disabled"),
-          dependencyId: dep("dep-2"),
-          ownerId: OWNER_C,
-          redistributionEnabled: false,
-        });
-
-        const init = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
-        await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          expectedHeadVersionId: init,
-          newVersionId: ver("v1"),
-          payload: makePayload({ label: "snap-v1", privateSecret: "sec-1" }),
-          dependencyVersionIds: [depVer("dep-enabled")],
-        });
-        await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          linkId: link("link-1"),
-          publicationId: pub("pub-1"),
-          tokenHash: tok("tok-1"),
-          expectedHeadVersionId: ver("v1"),
-        });
-
-        await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          expectedHeadVersionId: ver("v1"),
-          newVersionId: ver("v2"),
-          payload: makePayload({ label: "snap-v2", privateSecret: "sec-2" }),
-          dependencyVersionIds: [depVer("dep-disabled")],
-        });
-
-        const refused = await opts.writer.updatePublicLinkToNewest(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          linkId: link("link-1"),
-          expectedPublicationId: pub("pub-1"),
-          expectedHeadVersionId: ver("v2"),
-          newPublicationId: pub("pub-2"),
-        });
-        expect(refused.isErr()).toBe(true);
-        if (refused.isErr()) {
-          expect(refused.error).toEqual({
-            type: "entitlement_denied",
-            dependencyVersionIds: [depVer("dep-disabled")],
-          });
-        }
-
-        // Prior snapshot still serves
-        const read = await opts.reader.getPublicProjection(db, tok("tok-1"));
-        expect(read).not.toBeNull();
-        assertProjectionSanitized(read as TProjection, {
-          label: "snap-v1",
-          privateSecret: "sec-1",
-        });
-
-        // No publication row appended and pointer unchanged
-        const pubRows = await db
-          .select()
-          .from(publications)
-          .where(eq(publications.linkId, link("link-1")));
-        expect(pubRows).toHaveLength(1);
-        expect(pubRows[0]?.id).toBe(pub("pub-1"));
-
-        const [linkRow] = await db
-          .select()
-          .from(publicLinks)
-          .where(eq(publicLinks.id, link("link-1")));
-        expect(linkRow?.currentPublicationId).toBe(pub("pub-1"));
-      });
-    });
-
-    test("7.12: explicit rollback to older version with disabled dependency is refused with history unchanged", async () => {
-      if (!opts.allowVersionRollback) {
-        return;
       }
 
-      await withDb(async (db) => {
-        await seedDependencyVersion(db, {
-          id: depVer("dep-old"),
-          dependencyId: dep("dep-old"),
-          ownerId: OWNER_B,
+      // Enable second dep -> publish & read succeed
+      await writer.setDependencyRedistribution(db, {
+        ownerId: "owner-c" as OwnerId,
+        dependencyVersionId: "dep-b" as DependencyVersionId,
+        enabled: true,
+      });
+      expect(
+        (
+          await writer.createPublicLink(db, {
+            ownerId: "owner-a" as OwnerId,
+            resourceId: "res-1" as ResourceId,
+            linkId: "link-1" as LinkId,
+            publicationId: "pub-1" as PublicationId,
+            tokenHash,
+            expectedHeadVersionId: "v1" as VersionId,
+          })
+        ).isOk(),
+      ).toBe(true);
+      expect(await reader.getPublicProjection(db, tokenHash)).toEqual({
+        title: "Two Deps",
+      });
+
+      // Disabling dep-a blocks reads
+      await writer.setDependencyRedistribution(db, {
+        ownerId: "owner-b" as OwnerId,
+        dependencyVersionId: "dep-a" as DependencyVersionId,
+        enabled: false,
+      });
+      expect(await reader.getPublicProjection(db, tokenHash)).toBeNull();
+
+      // Re-enabling dep-a and disabling dep-b also blocks reads
+      await writer.setDependencyRedistribution(db, {
+        ownerId: "owner-b" as OwnerId,
+        dependencyVersionId: "dep-a" as DependencyVersionId,
+        enabled: true,
+      });
+      expect(await reader.getPublicProjection(db, tokenHash)).toEqual({
+        title: "Two Deps",
+      });
+      await writer.setDependencyRedistribution(db, {
+        ownerId: "owner-c" as OwnerId,
+        dependencyVersionId: "dep-b" as DependencyVersionId,
+        enabled: false,
+      });
+      expect(await reader.getPublicProjection(db, tokenHash)).toBeNull();
+    });
+
+    // 7.03: Mixed own (disabled) + third-party (enabled)
+    test("7.03: applies owner exemption only to author's own dependency", async () => {
+      await seedDep({
+        id: "own-dep",
+        ownerId: "owner-a",
+        redistributionEnabled: false,
+      });
+      await seedDep({
+        id: "third-party-dep",
+        ownerId: "owner-b",
+        redistributionEnabled: true,
+      });
+      await seedResource({
+        id: "res-1",
+        ownerId: "owner-a",
+        versionId: "v1",
+        title: "Mixed",
+        depIds: ["own-dep", "third-party-dep"],
+      });
+
+      const tokenHash = await hashToken("tok-mixed");
+      const created = await writer.createPublicLink(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-1" as ResourceId,
+        linkId: "link-1" as LinkId,
+        publicationId: "pub-1" as PublicationId,
+        tokenHash,
+        expectedHeadVersionId: "v1" as VersionId,
+      });
+      expect(created.isOk()).toBe(true);
+      expect(await reader.getPublicProjection(db, tokenHash)).toEqual({
+        title: "Mixed",
+      });
+
+      await writer.setDependencyRedistribution(db, {
+        ownerId: "owner-b" as OwnerId,
+        dependencyVersionId: "third-party-dep" as DependencyVersionId,
+        enabled: false,
+      });
+      expect(await reader.getPublicProjection(db, tokenHash)).toBeNull();
+    });
+
+    // 7.04: Owner exemption on publish, update, and read while third-party link is blocked
+    test("7.04: lets dependency owner publish, update, and read while third-party link is denied", async () => {
+      await seedDep({
+        id: "shared-dep",
+        ownerId: "owner-b",
+        redistributionEnabled: true,
+      });
+      await seedResource({
+        id: "res-a",
+        ownerId: "owner-a",
+        versionId: "a-v1",
+        title: "Third-Party Resource",
+        depIds: ["shared-dep"],
+      });
+      const thirdPartyHash = await hashToken("tok-third-party");
+      expect(
+        (
+          await writer.createPublicLink(db, {
+            ownerId: "owner-a" as OwnerId,
+            resourceId: "res-a" as ResourceId,
+            linkId: "link-a" as LinkId,
+            publicationId: "pub-a-1" as PublicationId,
+            tokenHash: thirdPartyHash,
+            expectedHeadVersionId: "a-v1" as VersionId,
+          })
+        ).isOk(),
+      ).toBe(true);
+
+      // Owner B disables third-party redistribution
+      await writer.setDependencyRedistribution(db, {
+        ownerId: "owner-b" as OwnerId,
+        dependencyVersionId: "shared-dep" as DependencyVersionId,
+        enabled: false,
+      });
+
+      // Owner B publishes, saves V2, updates, and reads their own resource using shared-dep
+      await seedResource({
+        id: "res-b",
+        ownerId: "owner-b",
+        versionId: "b-v1",
+        title: "Owner V1",
+        depIds: ["shared-dep"],
+      });
+      const ownerHash = await hashToken("tok-owner");
+      expect(
+        (
+          await writer.createPublicLink(db, {
+            ownerId: "owner-b" as OwnerId,
+            resourceId: "res-b" as ResourceId,
+            linkId: "link-b" as LinkId,
+            publicationId: "pub-b-1" as PublicationId,
+            tokenHash: ownerHash,
+            expectedHeadVersionId: "b-v1" as VersionId,
+          })
+        ).isOk(),
+      ).toBe(true);
+
+      expect(
+        (
+          await writer.saveVersion(db, {
+            ownerId: "owner-b" as OwnerId,
+            resourceId: "res-b" as ResourceId,
+            expectedHeadVersionId: "b-v1" as VersionId,
+            newVersionId: "b-v2" as VersionId,
+            payload: makePayload("Owner V2"),
+            dependencyVersionIds: ["shared-dep" as DependencyVersionId],
+          })
+        ).isOk(),
+      ).toBe(true);
+
+      expect(
+        (
+          await writer.updatePublicLinkToNewest(db, {
+            ownerId: "owner-b" as OwnerId,
+            resourceId: "res-b" as ResourceId,
+            linkId: "link-b" as LinkId,
+            expectedPublicationId: "pub-b-1" as PublicationId,
+            expectedHeadVersionId: "b-v2" as VersionId,
+            newPublicationId: "pub-b-2" as PublicationId,
+          })
+        ).isOk(),
+      ).toBe(true);
+
+      expect(await reader.getPublicProjection(db, ownerHash)).toEqual({
+        title: "Owner V2",
+      });
+      expect(await reader.getPublicProjection(db, thirdPartyHash)).toBeNull();
+    });
+
+    // 7.05: Zero dependencies unaffected by unrelated toggle
+    test("7.05: allows zero-dependency resources regardless of unrelated entitlements", async () => {
+      await seedDep({
+        id: "unrelated",
+        ownerId: "owner-b",
+        redistributionEnabled: true,
+      });
+      await seedResource({
+        id: "res-1",
+        ownerId: "owner-a",
+        versionId: "v1",
+        title: "Standalone",
+      });
+      const tokenHash = await hashToken("tok-none");
+      expect(
+        (
+          await writer.createPublicLink(db, {
+            ownerId: "owner-a" as OwnerId,
+            resourceId: "res-1" as ResourceId,
+            linkId: "link-1" as LinkId,
+            publicationId: "pub-1" as PublicationId,
+            tokenHash,
+            expectedHeadVersionId: "v1" as VersionId,
+          })
+        ).isOk(),
+      ).toBe(true);
+
+      await writer.setDependencyRedistribution(db, {
+        ownerId: "owner-b" as OwnerId,
+        dependencyVersionId: "unrelated" as DependencyVersionId,
+        enabled: false,
+      });
+      expect(await reader.getPublicProjection(db, tokenHash)).toEqual({
+        title: "Standalone",
+      });
+    });
+
+    // 7.06: Deduplicates repeated dependency references on save
+    test("7.06: deduplicates repeated references to the same dependency version on save", async () => {
+      await seedDep({
+        id: "dep-v1",
+        ownerId: "owner-b",
+        redistributionEnabled: true,
+      });
+      await seedResource({ id: "res-1", ownerId: "owner-a", versionId: "v1" });
+
+      const saved = await writer.saveVersion(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-1" as ResourceId,
+        expectedHeadVersionId: "v1" as VersionId,
+        newVersionId: "v2" as VersionId,
+        payload: makePayload("V2"),
+        dependencyVersionIds: [
+          "dep-v1" as DependencyVersionId,
+          "dep-v1" as DependencyVersionId,
+          "dep-v1" as DependencyVersionId,
+        ],
+      });
+      expect(saved.isOk()).toBe(true);
+
+      const refs = await db
+        .select()
+        .from(versionDependencyRefs)
+        .where(eq(versionDependencyRefs.versionId, "v2"));
+      expect(refs).toEqual([{ versionId: "v2", dependencyVersionId: "dep-v1" }]);
+    });
+
+    // 7.07: Cross-tenant entitlement mutation refused
+    test("7.07: refuses entitlement changes from a non-owner", async () => {
+      await seedDep({
+        id: "dep-v1",
+        ownerId: "owner-b",
+        redistributionEnabled: true,
+      });
+
+      const res = await writer.setDependencyRedistribution(db, {
+        ownerId: "owner-a" as OwnerId,
+        dependencyVersionId: "dep-v1" as DependencyVersionId,
+        enabled: false,
+      });
+      expect(res.isErr()).toBe(true);
+      if (res.isErr()) {
+        expect(res.error).toEqual({ type: "not_found" });
+      }
+
+      const [row] = await db
+        .select()
+        .from(dependencyVersions)
+        .where(eq(dependencyVersions.id, "dep-v1"));
+      expect(row?.redistributionEnabled).toBe(true);
+    });
+
+    // 7.08: Active link serves -> 404 on disable -> serves again on re-enable
+    test("7.08: toggles active link availability without republishing", async () => {
+      await seedDep({
+        id: "dep-v1",
+        ownerId: "owner-b",
+        redistributionEnabled: true,
+      });
+      await seedResource({
+        id: "res-1",
+        ownerId: "owner-a",
+        versionId: "v1",
+        title: "Live",
+        depIds: ["dep-v1"],
+      });
+      await writer.createPublicLink(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-1" as ResourceId,
+        linkId: "link-1" as LinkId,
+        publicationId: "pub-1" as PublicationId,
+        tokenHash: await hashToken("tok-toggle"),
+        expectedHeadVersionId: "v1" as VersionId,
+      });
+
+      const before = await fetchPublic(db, "tok-toggle");
+      expect(before.status).toBe(200);
+      expect(await before.json()).toEqual({ title: "Live" });
+
+      await writer.setDependencyRedistribution(db, {
+        ownerId: "owner-b" as OwnerId,
+        dependencyVersionId: "dep-v1" as DependencyVersionId,
+        enabled: false,
+      });
+      await expectUniformNotFound(await fetchPublic(db, "tok-toggle"));
+
+      await writer.setDependencyRedistribution(db, {
+        ownerId: "owner-b" as OwnerId,
+        dependencyVersionId: "dep-v1" as DependencyVersionId,
+        enabled: true,
+      });
+      const after = await fetchPublic(db, "tok-toggle");
+      expect(after.status).toBe(200);
+      expect(await after.json()).toEqual({ title: "Live" });
+    });
+
+    // 7.09: Unpublish vs. toggle in both orders; revoked links never revive
+    test("7.09: allows revoking a blocked link and never revives revoked links", async () => {
+      await seedDep({
+        id: "dep-v1",
+        ownerId: "owner-b",
+        redistributionEnabled: true,
+      });
+      await seedResource({
+        id: "res-1",
+        ownerId: "owner-a",
+        versionId: "v1",
+        title: "Revocable",
+        depIds: ["dep-v1"],
+      });
+
+      // Order A: revoke -> disable -> re-enable
+      await writer.createPublicLink(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-1" as ResourceId,
+        linkId: "link-a" as LinkId,
+        publicationId: "pub-a" as PublicationId,
+        tokenHash: await hashToken("tok-a"),
+        expectedHeadVersionId: "v1" as VersionId,
+      });
+      expect(
+        (
+          await writer.revokePublicLink(db, {
+            ownerId: "owner-a" as OwnerId,
+            resourceId: "res-1" as ResourceId,
+            linkId: "link-a" as LinkId,
+          })
+        ).isOk(),
+      ).toBe(true);
+
+      // Order B: disable -> revoke while blocked -> re-enable
+      await writer.createPublicLink(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-1" as ResourceId,
+        linkId: "link-b" as LinkId,
+        publicationId: "pub-b" as PublicationId,
+        tokenHash: await hashToken("tok-b"),
+        expectedHeadVersionId: "v1" as VersionId,
+      });
+
+      await writer.setDependencyRedistribution(db, {
+        ownerId: "owner-b" as OwnerId,
+        dependencyVersionId: "dep-v1" as DependencyVersionId,
+        enabled: false,
+      });
+      await expectUniformNotFound(await fetchPublic(db, "tok-b"));
+
+      const revokeBlocked = await writer.revokePublicLink(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-1" as ResourceId,
+        linkId: "link-b" as LinkId,
+      });
+      expect(revokeBlocked.isOk()).toBe(true);
+      if (revokeBlocked.isOk()) {
+        expect(revokeBlocked.value.alreadyRevoked).toBe(false);
+      }
+
+      await writer.setDependencyRedistribution(db, {
+        ownerId: "owner-b" as OwnerId,
+        dependencyVersionId: "dep-v1" as DependencyVersionId,
+        enabled: true,
+      });
+
+      await expectUniformNotFound(await fetchPublic(db, "tok-a"));
+      await expectUniformNotFound(await fetchPublic(db, "tok-b"));
+    });
+
+    // 7.10: Soft-deleted resource stays 404 across entitlement toggles
+    test("7.10: keeps a soft-deleted resource at 404 after dependency toggles", async () => {
+      await seedDep({
+        id: "dep-v1",
+        ownerId: "owner-b",
+        redistributionEnabled: true,
+      });
+      await seedResource({
+        id: "res-1",
+        ownerId: "owner-a",
+        versionId: "v1",
+        depIds: ["dep-v1"],
+      });
+      await writer.createPublicLink(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-1" as ResourceId,
+        linkId: "link-1" as LinkId,
+        publicationId: "pub-1" as PublicationId,
+        tokenHash: await hashToken("tok-del"),
+        expectedHeadVersionId: "v1" as VersionId,
+      });
+
+      await db.update(resources).set({ deletedAt: new Date() }).where(eq(resources.id, "res-1"));
+
+      await writer.setDependencyRedistribution(db, {
+        ownerId: "owner-b" as OwnerId,
+        dependencyVersionId: "dep-v1" as DependencyVersionId,
+        enabled: false,
+      });
+      await writer.setDependencyRedistribution(db, {
+        ownerId: "owner-b" as OwnerId,
+        dependencyVersionId: "dep-v1" as DependencyVersionId,
+        enabled: true,
+      });
+
+      await expectUniformNotFound(await fetchPublic(db, "tok-del"));
+    });
+
+    // 7.11: Update to newest fails when newest pins disabled dependency
+    test("7.11: refuses update to newest version with disabled dep and leaves current pub intact", async () => {
+      await seedDep({
+        id: "dep-disabled",
+        ownerId: "owner-b",
+        redistributionEnabled: false,
+      });
+      await seedResource({
+        id: "res-1",
+        ownerId: "owner-a",
+        versionId: "v1",
+        title: "Clean V1",
+      });
+      const tokenHash = await hashToken("tok-upd");
+      await writer.createPublicLink(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-1" as ResourceId,
+        linkId: "link-1" as LinkId,
+        publicationId: "pub-1" as PublicationId,
+        tokenHash,
+        expectedHeadVersionId: "v1" as VersionId,
+      });
+
+      await writer.saveVersion(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-1" as ResourceId,
+        expectedHeadVersionId: "v1" as VersionId,
+        newVersionId: "v2" as VersionId,
+        payload: makePayload("Blocked V2"),
+        dependencyVersionIds: ["dep-disabled" as DependencyVersionId],
+      });
+
+      const upd = await writer.updatePublicLinkToNewest(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-1" as ResourceId,
+        linkId: "link-1" as LinkId,
+        expectedPublicationId: "pub-1" as PublicationId,
+        expectedHeadVersionId: "v2" as VersionId,
+        newPublicationId: "pub-2" as PublicationId,
+      });
+      expect(upd.isErr()).toBe(true);
+      if (upd.isErr()) {
+        expect(upd.error).toEqual({
+          type: "entitlement_denied",
+          dependencyVersionIds: ["dep-disabled" as DependencyVersionId],
+        });
+      }
+
+      expect(await reader.getPublicProjection(db, tokenHash)).toEqual({
+        title: "Clean V1",
+      });
+      expect(await publicationIdsForLink("link-1")).toEqual(new Set(["pub-1"]));
+    });
+
+    // 7.12: Explicit rollback to an older version whose dependency is now disabled
+    test.if(allowVersionRollback)(
+      "7.12: refuses rollback to an older version with a disabled dep and requires disclosure",
+      async () => {
+        await seedDep({
+          id: "dep-v1",
+          ownerId: "owner-b",
           redistributionEnabled: true,
         });
-
-        const init = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
-        await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          expectedHeadVersionId: init,
-          newVersionId: ver("v1"),
-          payload: makePayload({ label: "older-v1", privateSecret: "sec-1" }),
-          dependencyVersionIds: [depVer("dep-old")],
+        await seedResource({
+          id: "res-1",
+          ownerId: "owner-a",
+          versionId: "v1",
+          title: "Old V1",
+          depIds: ["dep-v1"],
         });
-        await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          expectedHeadVersionId: ver("v1"),
-          newVersionId: ver("v2"),
-          payload: makePayload({ label: "current-v2", privateSecret: "sec-2" }),
+        const tokenHash = await hashToken("tok-rb");
+        await writer.createPublicLink(db, {
+          ownerId: "owner-a" as OwnerId,
+          resourceId: "res-1" as ResourceId,
+          linkId: "link-1" as LinkId,
+          publicationId: "pub-1" as PublicationId,
+          tokenHash,
+          expectedHeadVersionId: "v1" as VersionId,
+        });
+
+        await writer.saveVersion(db, {
+          ownerId: "owner-a" as OwnerId,
+          resourceId: "res-1" as ResourceId,
+          expectedHeadVersionId: "v1" as VersionId,
+          newVersionId: "v2" as VersionId,
+          payload: makePayload("Clean V2"),
           dependencyVersionIds: [],
         });
-        await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          linkId: link("link-1"),
-          publicationId: pub("pub-1"),
-          tokenHash: tok("tok-1"),
-          expectedHeadVersionId: ver("v2"),
+        await writer.updatePublicLinkToNewest(db, {
+          ownerId: "owner-a" as OwnerId,
+          resourceId: "res-1" as ResourceId,
+          linkId: "link-1" as LinkId,
+          expectedPublicationId: "pub-1" as PublicationId,
+          expectedHeadVersionId: "v2" as VersionId,
+          newPublicationId: "pub-2" as PublicationId,
         });
 
-        // Disable dependency pinned by older v1
-        await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_B,
-          dependencyVersionId: depVer("dep-old"),
+        // Missing disclosure is refused before DB mutation
+        const noDisclosure = await writer.updatePublicLinkToVersion(db, {
+          ownerId: "owner-a" as OwnerId,
+          resourceId: "res-1" as ResourceId,
+          linkId: "link-1" as LinkId,
+          expectedPublicationId: "pub-2" as PublicationId,
+          targetVersionId: "v1" as VersionId,
+          newPublicationId: "pub-no-disc" as PublicationId,
+          disclosureConfirmed: false,
+        });
+        expect(noDisclosure.isErr()).toBe(true);
+        if (noDisclosure.isErr()) {
+          expect(noDisclosure.error).toEqual({ type: "disclosure_required" });
+        }
+
+        // Disable dep-v1 -> confirmed rollback to v1 must be refused
+        await writer.setDependencyRedistribution(db, {
+          ownerId: "owner-b" as OwnerId,
+          dependencyVersionId: "dep-v1" as DependencyVersionId,
           enabled: false,
         });
-
-        const refused = await opts.writer.updatePublicLinkToVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-          linkId: link("link-1"),
-          expectedPublicationId: pub("pub-1"),
-          targetVersionId: ver("v1"),
-          newPublicationId: pub("pub-2"),
+        const rollback = await writer.updatePublicLinkToVersion(db, {
+          ownerId: "owner-a" as OwnerId,
+          resourceId: "res-1" as ResourceId,
+          linkId: "link-1" as LinkId,
+          expectedPublicationId: "pub-2" as PublicationId,
+          targetVersionId: "v1" as VersionId,
+          newPublicationId: "pub-3" as PublicationId,
           disclosureConfirmed: true,
         });
-        expect(refused.isErr()).toBe(true);
-        if (refused.isErr()) {
-          expect(refused.error).toEqual({
+        expect(rollback.isErr()).toBe(true);
+        if (rollback.isErr()) {
+          expect(rollback.error).toEqual({
             type: "entitlement_denied",
-            dependencyVersionIds: [depVer("dep-old")],
+            dependencyVersionIds: ["dep-v1" as DependencyVersionId],
           });
         }
 
-        const pubRows = await db
-          .select()
-          .from(publications)
-          .where(eq(publications.linkId, link("link-1")));
-        expect(pubRows).toHaveLength(1);
-        expect(pubRows[0]?.id).toBe(pub("pub-1"));
-
-        const read = await opts.reader.getPublicProjection(db, tok("tok-1"));
-        expect(read).not.toBeNull();
-        assertProjectionSanitized(read as TProjection, {
-          label: "current-v2",
-          privateSecret: "sec-2",
+        expect(await reader.getPublicProjection(db, tokenHash)).toEqual({
+          title: "Clean V2",
         });
+        expect(await publicationIdsForLink("link-1")).toEqual(new Set(["pub-1", "pub-2"]));
+      },
+    );
+
+    // 7.13: Uniform no-oracle 404 across all denial reasons
+    test("7.13: returns identical no-store 404 for unknown, revoked, deleted, and blocked links", async () => {
+      await seedDep({
+        id: "dep-v1",
+        ownerId: "owner-b",
+        redistributionEnabled: true,
       });
+
+      // Revoked link
+      await seedResource({ id: "res-rev", ownerId: "owner-a", versionId: "v-rev" });
+      await writer.createPublicLink(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-rev" as ResourceId,
+        linkId: "link-rev" as LinkId,
+        publicationId: "pub-rev" as PublicationId,
+        tokenHash: await hashToken("tok-revoked"),
+        expectedHeadVersionId: "v-rev" as VersionId,
+      });
+      await writer.revokePublicLink(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-rev" as ResourceId,
+        linkId: "link-rev" as LinkId,
+      });
+
+      // Soft-deleted resource
+      await seedResource({ id: "res-del", ownerId: "owner-a", versionId: "v-del" });
+      await writer.createPublicLink(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-del" as ResourceId,
+        linkId: "link-del" as LinkId,
+        publicationId: "pub-del" as PublicationId,
+        tokenHash: await hashToken("tok-deleted"),
+        expectedHeadVersionId: "v-del" as VersionId,
+      });
+      await db.update(resources).set({ deletedAt: new Date() }).where(eq(resources.id, "res-del"));
+
+      // Entitlement-blocked link
+      await seedResource({
+        id: "res-blk",
+        ownerId: "owner-a",
+        versionId: "v-blk",
+        depIds: ["dep-v1"],
+      });
+      await writer.createPublicLink(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-blk" as ResourceId,
+        linkId: "link-blk" as LinkId,
+        publicationId: "pub-blk" as PublicationId,
+        tokenHash: await hashToken("tok-blocked"),
+        expectedHeadVersionId: "v-blk" as VersionId,
+      });
+      await writer.setDependencyRedistribution(db, {
+        ownerId: "owner-b" as OwnerId,
+        dependencyVersionId: "dep-v1" as DependencyVersionId,
+        enabled: false,
+      });
+
+      for (const tok of ["tok-unknown", "tok-revoked", "tok-deleted", "tok-blocked"]) {
+        await expectUniformNotFound(await fetchPublic(db, tok));
+      }
     });
 
-    test("7.13: unknown token, revoked link, deleted resource, and entitlement-blocked link produce uniform denial", async () => {
-      await withDb(async (db) => {
-        await seedDependencyVersion(db, {
-          id: depVer("dep-block"),
-          dependencyId: dep("dep-block"),
-          ownerId: OWNER_B,
-          redistributionEnabled: true,
-        });
-
-        // 1. Revoked link
-        const initRev = await seedResource(db, { id: res("res-revoked"), ownerId: OWNER_A });
-        await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-revoked"),
-          expectedHeadVersionId: initRev,
-          newVersionId: ver("v-rev"),
-          payload: makePayload({ label: "rev", privateSecret: "sec-rev" }),
-          dependencyVersionIds: [],
-        });
-        await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-revoked"),
-          linkId: link("link-rev"),
-          publicationId: pub("pub-rev"),
-          tokenHash: tok("tok-rev"),
-          expectedHeadVersionId: ver("v-rev"),
-        });
-        await opts.writer.revokePublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-revoked"),
-          linkId: link("link-rev"),
-        });
-
-        // 2. Soft-deleted resource
-        const initDel = await seedResource(db, { id: res("res-deleted"), ownerId: OWNER_A });
-        await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-deleted"),
-          expectedHeadVersionId: initDel,
-          newVersionId: ver("v-del"),
-          payload: makePayload({ label: "del", privateSecret: "sec-del" }),
-          dependencyVersionIds: [],
-        });
-        await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-deleted"),
-          linkId: link("link-del"),
-          publicationId: pub("pub-del"),
-          tokenHash: tok("tok-del"),
-          expectedHeadVersionId: ver("v-del"),
-        });
-        await softDeleteResource(db, res("res-deleted"));
-
-        // 3. Entitlement-blocked link
-        const initBlk = await seedResource(db, { id: res("res-blocked"), ownerId: OWNER_A });
-        await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-blocked"),
-          expectedHeadVersionId: initBlk,
-          newVersionId: ver("v-blk"),
-          payload: makePayload({ label: "blk", privateSecret: "sec-blk" }),
-          dependencyVersionIds: [depVer("dep-block")],
-        });
-        await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-blocked"),
-          linkId: link("link-blk"),
-          publicationId: pub("pub-blk"),
-          tokenHash: tok("tok-blk"),
-          expectedHeadVersionId: ver("v-blk"),
-        });
-        await opts.writer.setDependencyRedistribution(db, {
-          ownerId: OWNER_B,
-          dependencyVersionId: depVer("dep-block"),
-          enabled: false,
-        });
-
-        const deniedTokens = [tok("tok-unknown"), tok("tok-rev"), tok("tok-del"), tok("tok-blk")];
-
-        for (const tokenHash of deniedTokens) {
-          expect(await opts.reader.getPublicProjection(db, tokenHash)).toBeNull();
-          await assertHttpNotFound(db, tokenHash);
-        }
+    // 7.14: Exact pins, sanitized projection, and mid-transaction rollback atomicity
+    test("7.14: persists exact pins & sanitized projection, and rolls back completely on mid-txn failure", async () => {
+      await seedDep({
+        id: "dep-1",
+        ownerId: "owner-b",
+        redistributionEnabled: true,
       });
-    });
+      await seedDep({
+        id: "dep-2",
+        ownerId: "owner-b",
+        redistributionEnabled: true,
+      });
+      await seedResource({ id: "res-1", ownerId: "owner-a", versionId: "v1" });
 
-    test("7.14: pins & projection persist atomically on success and roll back completely on injected failure", async () => {
-      await withDb(async (db) => {
-        await seedDependencyVersion(db, {
-          id: depVer("dep-1"),
-          dependencyId: dep("d-1"),
-          ownerId: OWNER_B,
-          redistributionEnabled: true,
-        });
-        await seedDependencyVersion(db, {
-          id: depVer("dep-2"),
-          dependencyId: dep("d-2"),
-          ownerId: OWNER_C,
-          redistributionEnabled: true,
-        });
+      // Success path: pins and sanitized projection match
+      const saved = await writer.saveVersion(db, {
+        ownerId: "owner-a" as OwnerId,
+        resourceId: "res-1" as ResourceId,
+        expectedHeadVersionId: "v1" as VersionId,
+        newVersionId: "v2" as VersionId,
+        payload: makePayload("Sanitized Title", "top-secret-provenance"),
+        dependencyVersionIds: ["dep-1" as DependencyVersionId, "dep-2" as DependencyVersionId],
+      });
+      expect(saved.isOk()).toBe(true);
 
-        const ctx: ContractSuitePayloadContext = {
-          label: "atomic-ok",
-          privateSecret: "top-secret-provenance-xyz",
-        };
-        const initOk = await seedResource(db, { id: res("res-ok"), ownerId: OWNER_A });
-        const saved = await opts.writer.saveVersion(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-ok"),
-          expectedHeadVersionId: initOk,
-          newVersionId: ver("v-ok"),
-          payload: makePayload(ctx),
-          dependencyVersionIds: [depVer("dep-2"), depVer("dep-1")],
-        });
-        expect(saved.isOk()).toBe(true);
+      const refs = await db
+        .select()
+        .from(versionDependencyRefs)
+        .where(eq(versionDependencyRefs.versionId, "v2"));
+      expect(new Set(refs.map((r) => r.dependencyVersionId))).toEqual(new Set(["dep-1", "dep-2"]));
 
-        const published = await opts.writer.createPublicLink(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-ok"),
-          linkId: link("link-ok"),
-          publicationId: pub("pub-ok"),
-          tokenHash: tok("tok-ok"),
-          expectedHeadVersionId: ver("v-ok"),
-        });
-        expect(published.isOk()).toBe(true);
+      const tokHash = await hashToken("tok-ok");
+      expect(
+        (
+          await writer.createPublicLink(db, {
+            ownerId: "owner-a" as OwnerId,
+            resourceId: "res-1" as ResourceId,
+            linkId: "link-1" as LinkId,
+            publicationId: "pub-1" as PublicationId,
+            tokenHash: tokHash,
+            expectedHeadVersionId: "v2" as VersionId,
+          })
+        ).isOk(),
+      ).toBe(true);
 
-        // Verify stored pins match submitted dependencies
-        const storedRefs = await db
-          .select({ dependencyVersionId: versionDependencyRefs.dependencyVersionId })
-          .from(versionDependencyRefs)
-          .where(eq(versionDependencyRefs.versionId, ver("v-ok")))
-          .orderBy(asc(versionDependencyRefs.dependencyVersionId));
-        expect(storedRefs.map((r) => r.dependencyVersionId)).toEqual([
-          depVer("dep-1"),
-          depVer("dep-2"),
-        ]);
+      const proj = await reader.getPublicProjection(db, tokHash);
+      expect(proj).toEqual({ title: "Sanitized Title" });
+      expect(JSON.stringify(proj)).not.toContain("top-secret-provenance");
+      expect(JSON.stringify(proj)).not.toContain("author@example.com");
 
-        // Verify projection excludes private metadata
-        const projection = await opts.reader.getPublicProjection(db, tok("tok-ok"));
-        expect(projection).not.toBeNull();
-        assertProjectionSanitized(projection as TProjection, ctx);
-
-        // Inject a failure after writes begin inside a composed transaction
-        await expect(
-          db.transaction(async (tx) => {
-            const v2 = await opts.writer.saveVersion(tx, {
-              ownerId: OWNER_A,
-              resourceId: res("res-ok"),
-              expectedHeadVersionId: ver("v-ok"),
-              newVersionId: ver("v-fail"),
-              payload: makePayload({ label: "should-rollback", privateSecret: "sec-fail" }),
-              dependencyVersionIds: [depVer("dep-1")],
-            });
-            expect(v2.isOk()).toBe(true);
-
-            const u2 = await opts.writer.updatePublicLinkToNewest(tx, {
-              ownerId: OWNER_A,
-              resourceId: res("res-ok"),
-              linkId: link("link-ok"),
-              expectedPublicationId: pub("pub-ok"),
-              expectedHeadVersionId: ver("v-fail"),
-              newPublicationId: pub("pub-fail"),
-            });
-            expect(u2.isOk()).toBe(true);
-
-            throw new Error("injected mid-transaction failure");
+      // Failure path A: saveVersion writes resource_versions, then fails FK on version_dependency_refs
+      await expect(
+        Promise.resolve(
+          writer.saveVersion(db, {
+            ownerId: "owner-a" as OwnerId,
+            resourceId: "res-1" as ResourceId,
+            expectedHeadVersionId: "v2" as VersionId,
+            newVersionId: "v3-fail" as VersionId,
+            payload: makePayload("Should Roll Back"),
+            dependencyVersionIds: [
+              "dep-1" as DependencyVersionId,
+              "missing-dep" as DependencyVersionId,
+            ],
           }),
-        ).rejects.toThrow("injected mid-transaction failure");
+        ),
+      ).rejects.toThrow();
 
-        // Zero partial writes committed
-        const failedVersions = await db
-          .select()
-          .from(resourceVersions)
-          .where(eq(resourceVersions.id, ver("v-fail")));
-        expect(failedVersions).toHaveLength(0);
-
-        const failedRefs = await db
+      const [resAfterSaveFail] = await db.select().from(resources).where(eq(resources.id, "res-1"));
+      expect(resAfterSaveFail?.headVersionId).toBe("v2");
+      expect(
+        await db.select().from(resourceVersions).where(eq(resourceVersions.id, "v3-fail")),
+      ).toHaveLength(0);
+      expect(
+        await db
           .select()
           .from(versionDependencyRefs)
-          .where(eq(versionDependencyRefs.versionId, ver("v-fail")));
-        expect(failedRefs).toHaveLength(0);
+          .where(eq(versionDependencyRefs.versionId, "v3-fail")),
+      ).toHaveLength(0);
 
-        const allPubs = await db
-          .select()
-          .from(publications)
-          .where(eq(publications.linkId, link("link-ok")));
-        expect(allPubs.map((p) => p.id)).toEqual([pub("pub-ok")]);
+      // Failure path B: createPublicLink inserts public_links, then fails PK on colliding publicationId
+      await expect(
+        Promise.resolve(
+          writer.createPublicLink(db, {
+            ownerId: "owner-a" as OwnerId,
+            resourceId: "res-1" as ResourceId,
+            linkId: "link-fail" as LinkId,
+            publicationId: "pub-1" as PublicationId, // collides after public_links insert
+            tokenHash: await hashToken("tok-fail"),
+            expectedHeadVersionId: "v2" as VersionId,
+          }),
+        ),
+      ).rejects.toThrow();
 
-        const [linkRow] = await db
-          .select()
-          .from(publicLinks)
-          .where(eq(publicLinks.id, link("link-ok")));
-        expect(linkRow?.currentPublicationId).toBe(pub("pub-ok"));
-
-        // Public projection still reflects the original committed snapshot
-        const afterFail = await opts.reader.getPublicProjection(db, tok("tok-ok"));
-        expect(afterFail).toEqual(projection);
-      });
+      expect(
+        await db.select().from(publicLinks).where(eq(publicLinks.id, "link-fail")),
+      ).toHaveLength(0);
+      expect(await publicationIdsForLink("link-1")).toEqual(new Set(["pub-1"]));
     });
+  });
+
+  // =========================================================================
+  // fast-check stateful property-based test against PGlite
+  // =========================================================================
+  describe("@gavmor/exequatur fast-check stateful invariants (PGlite)", () => {
+    interface RefDep {
+      ownerId: string;
+      enabled: boolean;
+    }
+    interface RefResource {
+      ownerId: string;
+      headVersionId: string;
+      deleted: boolean;
+      versionIds: string[];
+    }
+    interface RefVersion {
+      resourceId: string;
+      title: string;
+      depIds: string[];
+    }
+    interface RefLink {
+      resourceId: string;
+      tokenHash: TokenHash;
+      currentPubId: string;
+      revoked: boolean;
+    }
+    interface RefPub {
+      linkId: string;
+      resourceId: string;
+      versionId: string;
+    }
+    interface RefState {
+      seq: number;
+      deps: Map<string, RefDep>;
+      resources: Map<string, RefResource>;
+      versions: Map<string, RefVersion>;
+      links: Map<string, RefLink>;
+      publications: Map<string, RefPub>;
+    }
+    interface RealEnv {
+      db: PgDbOrTx;
+      writer: ExequaturWriter<GatePayload, GateProjection>;
+      reader: ExequaturReader<GateProjection>;
+    }
+
+    const OWNERS = ["owner-b", "owner-a"] as const;
+    const DEP_IDS = ["dep-b1", "dep-b2", "dep-a1"] as const;
+    const RES_IDS = ["res-b", "res-a"] as const;
+
+    function deniedDeps(
+      m: Readonly<RefState>,
+      versionId: string,
+      resourceOwnerId: string,
+    ): DependencyVersionId[] {
+      const ver = m.versions.get(versionId);
+      if (!ver) return [];
+      const blocked: DependencyVersionId[] = [];
+      for (const depId of [...ver.depIds].toSorted()) {
+        const dep = m.deps.get(depId);
+        if (!dep || (dep.ownerId !== resourceOwnerId && !dep.enabled)) {
+          blocked.push(depId as DependencyVersionId);
+        }
+      }
+      return blocked;
+    }
+
+    function expectedProjection(m: Readonly<RefState>, link: RefLink): GateProjection | null {
+      if (link.revoked) return null;
+      const res = m.resources.get(link.resourceId);
+      if (!res || res.deleted) return null;
+      const pubRow = m.publications.get(link.currentPubId);
+      if (!pubRow) return null;
+      const ver = m.versions.get(pubRow.versionId);
+      if (!ver) return null;
+      if (deniedDeps(m, pubRow.versionId, res.ownerId).length > 0) return null;
+      return { title: ver.title };
+    }
+
+    async function assertInvariants(m: Readonly<RefState>, r: RealEnv) {
+      for (const link of m.links.values()) {
+        const actual = await r.reader.getPublicProjection(r.db, link.tokenHash);
+        expect(actual).toEqual(expectedProjection(m, link));
+      }
+      const dbPubs = await r.db.select({ id: publications.id }).from(publications);
+      expect(new Set(dbPubs.map((p) => p.id))).toEqual(new Set(m.publications.keys()));
+    }
+
+    const saveCmdArb = fc
+      .record({
+        resourceId: fc.constantFrom(...RES_IDS),
+        actorId: fc.constantFrom(...OWNERS),
+        depIds: fc.subarray([...DEP_IDS]),
+        staleHead: fc.boolean(),
+      })
+      .map((args): fc.AsyncCommand<RefState, RealEnv> => ({
+        check: () => true,
+        async run(m, r) {
+          const res = m.resources.get(args.resourceId);
+          if (!res) throw new Error(`Missing resource ${args.resourceId}`);
+          const newVersionId = `v-${++m.seq}` as VersionId;
+          const expectedHead = (args.staleHead ? "stale-head" : res.headVersionId) as VersionId;
+          const title = `Title ${newVersionId}`;
+
+          const out = await r.writer.saveVersion(r.db, {
+            ownerId: args.actorId as OwnerId,
+            resourceId: args.resourceId as ResourceId,
+            expectedHeadVersionId: expectedHead,
+            newVersionId,
+            payload: {
+              title,
+              provenance: {
+                internalAuthorEmail: "hidden@example.com",
+                secretNotes: "secret",
+              },
+            },
+            dependencyVersionIds: args.depIds as DependencyVersionId[],
+          });
+
+          if (res.deleted || res.ownerId !== args.actorId) {
+            assertErrEquals(out, { type: "not_found" });
+          } else if (args.staleHead) {
+            assertErrEquals(out, { type: "conflict", reason: "stale_head" });
+          } else {
+            expect(out.isOk()).toBe(true);
+            res.headVersionId = newVersionId;
+            res.versionIds.push(newVersionId);
+            m.versions.set(newVersionId, {
+              resourceId: args.resourceId,
+              title,
+              depIds: [...new Set(args.depIds)],
+            });
+          }
+          await assertInvariants(m, r);
+        },
+        toString: () => `SaveVersion(${JSON.stringify(args)})`,
+      }));
+
+    const createLinkCmdArb = fc
+      .record({
+        resourceId: fc.constantFrom(...RES_IDS),
+        actorId: fc.constantFrom(...OWNERS),
+        staleHead: fc.boolean(),
+      })
+      .map((args): fc.AsyncCommand<RefState, RealEnv> => ({
+        check: (m) => m.links.size < 6,
+        async run(m, r) {
+          const res = m.resources.get(args.resourceId);
+          if (!res) throw new Error(`Missing resource ${args.resourceId}`);
+          const n = ++m.seq;
+          const linkId = `link-${n}` as LinkId;
+          const publicationId = `pub-${n}` as PublicationId;
+          const tokenHash = `hash-${n}` as TokenHash;
+          const expectedHead = (args.staleHead ? "stale-head" : res.headVersionId) as VersionId;
+
+          const out = await r.writer.createPublicLink(r.db, {
+            ownerId: args.actorId as OwnerId,
+            resourceId: args.resourceId as ResourceId,
+            linkId,
+            publicationId,
+            tokenHash,
+            expectedHeadVersionId: expectedHead,
+          });
+
+          if (res.deleted || res.ownerId !== args.actorId) {
+            assertErrEquals(out, { type: "not_found" });
+          } else if (args.staleHead) {
+            assertErrEquals(out, { type: "conflict", reason: "stale_head" });
+          } else {
+            const blocked = deniedDeps(m, res.headVersionId, res.ownerId);
+            if (blocked.length > 0) {
+              assertErrEquals(out, {
+                type: "entitlement_denied",
+                dependencyVersionIds: blocked,
+              });
+            } else {
+              expect(out.isOk()).toBe(true);
+              m.links.set(linkId, {
+                resourceId: args.resourceId,
+                tokenHash,
+                currentPubId: publicationId,
+                revoked: false,
+              });
+              m.publications.set(publicationId, {
+                linkId,
+                resourceId: args.resourceId,
+                versionId: res.headVersionId,
+              });
+            }
+          }
+          await assertInvariants(m, r);
+        },
+        toString: () => `CreateLink(${JSON.stringify(args)})`,
+      }));
+
+    const updateNewestCmdArb = fc
+      .record({
+        linkIndex: fc.nat(5),
+        actorId: fc.constantFrom(...OWNERS),
+        staleHead: fc.boolean(),
+        stalePub: fc.boolean(),
+      })
+      .map((args): fc.AsyncCommand<RefState, RealEnv> => ({
+        check: (m) => m.links.size > 0,
+        async run(m, r) {
+          const entries = [...m.links.entries()];
+          const entry = entries[args.linkIndex % entries.length];
+          if (!entry) return;
+          const [linkId, link] = entry;
+          const res = m.resources.get(link.resourceId);
+          if (!res) throw new Error(`Missing resource ${link.resourceId}`);
+          const newPubId = `pub-${++m.seq}` as PublicationId;
+
+          const out = await r.writer.updatePublicLinkToNewest(r.db, {
+            ownerId: args.actorId as OwnerId,
+            resourceId: link.resourceId as ResourceId,
+            linkId: linkId as LinkId,
+            expectedPublicationId: (args.stalePub
+              ? "stale-pub"
+              : link.currentPubId) as PublicationId,
+            expectedHeadVersionId: (args.staleHead ? "stale-head" : res.headVersionId) as VersionId,
+            newPublicationId: newPubId,
+          });
+
+          if (res.deleted || res.ownerId !== args.actorId) {
+            assertErrEquals(out, { type: "not_found" });
+          } else if (args.staleHead) {
+            assertErrEquals(out, { type: "conflict", reason: "stale_head" });
+          } else if (link.revoked) {
+            assertErrEquals(out, { type: "conflict", reason: "link_revoked" });
+          } else if (args.stalePub) {
+            assertErrEquals(out, {
+              type: "conflict",
+              reason: "stale_publication",
+            });
+          } else {
+            const blocked = deniedDeps(m, res.headVersionId, res.ownerId);
+            if (blocked.length > 0) {
+              assertErrEquals(out, {
+                type: "entitlement_denied",
+                dependencyVersionIds: blocked,
+              });
+            } else {
+              expect(out.isOk()).toBe(true);
+              link.currentPubId = newPubId;
+              m.publications.set(newPubId, {
+                linkId,
+                resourceId: link.resourceId,
+                versionId: res.headVersionId,
+              });
+            }
+          }
+          await assertInvariants(m, r);
+        },
+        toString: () => `UpdateNewest(${JSON.stringify(args)})`,
+      }));
+
+    const rollbackCmdArb = fc
+      .record({
+        linkIndex: fc.nat(5),
+        versionIndex: fc.nat(5),
+        actorId: fc.constantFrom(...OWNERS),
+        disclosureConfirmed: fc.boolean(),
+      })
+      .map((args): fc.AsyncCommand<RefState, RealEnv> => ({
+        check: (m) => m.links.size > 0,
+        async run(m, r) {
+          const entries = [...m.links.entries()];
+          const entry = entries[args.linkIndex % entries.length];
+          if (!entry) return;
+          const [linkId, link] = entry;
+          const res = m.resources.get(link.resourceId);
+          if (!res) throw new Error(`Missing resource ${link.resourceId}`);
+          const targetVersionId = res.versionIds[args.versionIndex % res.versionIds.length];
+          if (!targetVersionId) return;
+          const newPubId = `pub-${++m.seq}` as PublicationId;
+
+          const out = await r.writer.updatePublicLinkToVersion(r.db, {
+            ownerId: args.actorId as OwnerId,
+            resourceId: link.resourceId as ResourceId,
+            linkId: linkId as LinkId,
+            expectedPublicationId: link.currentPubId as PublicationId,
+            targetVersionId: targetVersionId as VersionId,
+            newPublicationId: newPubId,
+            disclosureConfirmed: args.disclosureConfirmed,
+          });
+
+          if (!allowVersionRollback || !args.disclosureConfirmed) {
+            assertErrEquals(out, { type: "disclosure_required" });
+          } else if (res.deleted || res.ownerId !== args.actorId) {
+            assertErrEquals(out, { type: "not_found" });
+          } else if (link.revoked) {
+            assertErrEquals(out, { type: "conflict", reason: "link_revoked" });
+          } else {
+            const blocked = deniedDeps(m, targetVersionId, res.ownerId);
+            if (blocked.length > 0) {
+              assertErrEquals(out, {
+                type: "entitlement_denied",
+                dependencyVersionIds: blocked,
+              });
+            } else {
+              expect(out.isOk()).toBe(true);
+              link.currentPubId = newPubId;
+              m.publications.set(newPubId, {
+                linkId,
+                resourceId: link.resourceId,
+                versionId: targetVersionId,
+              });
+            }
+          }
+          await assertInvariants(m, r);
+        },
+        toString: () => `Rollback(${JSON.stringify(args)})`,
+      }));
+
+    const revokeCmdArb = fc
+      .record({
+        linkIndex: fc.nat(5),
+        actorId: fc.constantFrom(...OWNERS),
+      })
+      .map((args): fc.AsyncCommand<RefState, RealEnv> => ({
+        check: (m) => m.links.size > 0,
+        async run(m, r) {
+          const entries = [...m.links.entries()];
+          const entry = entries[args.linkIndex % entries.length];
+          if (!entry) return;
+          const [linkId, link] = entry;
+          const res = m.resources.get(link.resourceId);
+          if (!res) throw new Error(`Missing resource ${link.resourceId}`);
+
+          const out = await r.writer.revokePublicLink(r.db, {
+            ownerId: args.actorId as OwnerId,
+            resourceId: link.resourceId as ResourceId,
+            linkId: linkId as LinkId,
+          });
+
+          if (res.ownerId !== args.actorId) {
+            assertErrEquals(out, { type: "not_found" });
+          } else {
+            expect(out.isOk()).toBe(true);
+            if (out.isOk()) {
+              expect(out.value.alreadyRevoked).toBe(link.revoked);
+            }
+            link.revoked = true;
+          }
+          await assertInvariants(m, r);
+        },
+        toString: () => `Revoke(${JSON.stringify(args)})`,
+      }));
+
+    const toggleDepCmdArb = fc
+      .record({
+        depId: fc.constantFrom(...DEP_IDS),
+        actorId: fc.constantFrom(...OWNERS),
+        enabled: fc.boolean(),
+      })
+      .map((args): fc.AsyncCommand<RefState, RealEnv> => ({
+        check: () => true,
+        async run(m, r) {
+          const dep = m.deps.get(args.depId);
+          if (!dep) throw new Error(`Missing dependency ${args.depId}`);
+          const out = await r.writer.setDependencyRedistribution(r.db, {
+            ownerId: args.actorId as OwnerId,
+            dependencyVersionId: args.depId as DependencyVersionId,
+            enabled: args.enabled,
+          });
+
+          if (dep.ownerId !== args.actorId) {
+            assertErrEquals(out, { type: "not_found" });
+          } else {
+            expect(out.isOk()).toBe(true);
+            dep.enabled = args.enabled;
+          }
+          await assertInvariants(m, r);
+        },
+        toString: () => `ToggleDep(${JSON.stringify(args)})`,
+      }));
+
+    const softDeleteCmdArb = fc
+      .constantFrom(...RES_IDS)
+      .map((resourceId): fc.AsyncCommand<RefState, RealEnv> => ({
+        check: (m) => {
+          const res = m.resources.get(resourceId);
+          return res !== undefined && !res.deleted;
+        },
+        async run(m, r) {
+          const res = m.resources.get(resourceId);
+          if (!res) throw new Error(`Missing resource ${resourceId}`);
+          await r.db
+            .update(resources)
+            .set({ deletedAt: new Date() })
+            .where(eq(resources.id, resourceId));
+          res.deleted = true;
+          await assertInvariants(m, r);
+        },
+        toString: () => `SoftDelete(${resourceId})`,
+      }));
+
+    test("preserves entitlement, CAS, revocation permanence, and zero-orphan invariants across arbitrary sequences", async () => {
+      const commandsArb = fc.commands(
+        [
+          saveCmdArb,
+          createLinkCmdArb,
+          updateNewestCmdArb,
+          rollbackCmdArb,
+          revokeCmdArb,
+          toggleDepCmdArb,
+          softDeleteCmdArb,
+        ],
+        { maxCommands: 25 },
+      );
+
+      const truncateSql = sql.raw(`
+          TRUNCATE TABLE
+            ${pub}.publications,
+            ${pub}.public_links,
+            ${pub}.version_dependency_refs,
+            ${pub}.resource_versions,
+            ${pub}.resources,
+            ${ent}.dependency_versions
+          CASCADE
+        `);
+
+      const handle = await createDb();
+      try {
+        const db = handle.db;
+        await fc.assert(
+          fc.asyncProperty(commandsArb, async (cmds) => {
+            await db.execute(truncateSql);
+
+            await db.insert(dependencyVersions).values([
+              {
+                id: "dep-b1",
+                dependencyId: "dep-b",
+                ownerId: "owner-b",
+                redistributionEnabled: true,
+              },
+              {
+                id: "dep-b2",
+                dependencyId: "dep-b",
+                ownerId: "owner-b",
+                redistributionEnabled: false,
+              },
+              {
+                id: "dep-a1",
+                dependencyId: "dep-a",
+                ownerId: "owner-a",
+                redistributionEnabled: false,
+              },
+            ]);
+
+            await db.insert(resources).values([
+              {
+                id: "res-b",
+                ownerId: "owner-b",
+                name: "Resource B",
+                headVersionId: "res-b-v0",
+              },
+              {
+                id: "res-a",
+                ownerId: "owner-a",
+                name: "Resource A",
+                headVersionId: "res-a-v0",
+              },
+            ]);
+
+            await db.insert(resourceVersions).values([
+              {
+                id: "res-b-v0",
+                resourceId: "res-b",
+                payload: {
+                  title: "Resource B V0",
+                  provenance: {
+                    internalAuthorEmail: "b@example.com",
+                    secretNotes: "s",
+                  },
+                },
+                publicProjection: { title: "Resource B V0" },
+              },
+              {
+                id: "res-a-v0",
+                resourceId: "res-a",
+                payload: {
+                  title: "Resource A V0",
+                  provenance: {
+                    internalAuthorEmail: "a@example.com",
+                    secretNotes: "s",
+                  },
+                },
+                publicProjection: { title: "Resource A V0" },
+              },
+            ]);
+
+            const refState: RefState = {
+              seq: 0,
+              deps: new Map([
+                ["dep-b1", { ownerId: "owner-b", enabled: true }],
+                ["dep-b2", { ownerId: "owner-b", enabled: false }],
+                ["dep-a1", { ownerId: "owner-a", enabled: false }],
+              ]),
+              resources: new Map([
+                [
+                  "res-b",
+                  {
+                    ownerId: "owner-b",
+                    headVersionId: "res-b-v0",
+                    deleted: false,
+                    versionIds: ["res-b-v0"],
+                  },
+                ],
+                [
+                  "res-a",
+                  {
+                    ownerId: "owner-a",
+                    headVersionId: "res-a-v0",
+                    deleted: false,
+                    versionIds: ["res-a-v0"],
+                  },
+                ],
+              ]),
+              versions: new Map([
+                ["res-b-v0", { resourceId: "res-b", title: "Resource B V0", depIds: [] }],
+                ["res-a-v0", { resourceId: "res-a", title: "Resource A V0", depIds: [] }],
+              ]),
+              links: new Map(),
+              publications: new Map(),
+            };
+
+            await fc.asyncModelRun(() => ({ model: refState, real: { db, writer, reader } }), cmds);
+          }),
+          { numRuns: fuzzRuns },
+        );
+      } finally {
+        await handle.close();
+      }
+    }, 30_000);
   });
 }

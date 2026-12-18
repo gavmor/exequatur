@@ -42,6 +42,7 @@
     "@testcontainers/postgresql": "^12.2.3",
     "@types/bun": "latest",
     "drizzle-orm": "^0.45.4",
+    "fast-check": "^5.0.1",
     "lefthook": "^2.3.3",
     "neverthrow": "^8.2.0",
     "oxfmt": "^0.83.0",
@@ -53,6 +54,7 @@
     "@electric-sql/pglite": ">=0.2.0",
     "@testcontainers/postgresql": ">=10.0.0",
     "drizzle-orm": ">=0.38.0 <1.0.0",
+    "fast-check": ">=3.23.0",
     "neverthrow": "^8.0.0",
     "postgres": ">=3.0.0"
   },
@@ -61,6 +63,9 @@
       "optional": true
     },
     "@testcontainers/postgresql": {
+      "optional": true
+    },
+    "fast-check": {
       "optional": true
     },
     "postgres": {

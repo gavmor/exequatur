@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { errAsync, type ResultAsync } from "neverthrow";
+import { ResultAsync, errAsync } from "neverthrow";
 import type { z } from "zod";
 
 import type { ExequaturSchema } from "../schema/index.js";
@@ -145,54 +145,58 @@ export function createExequaturWriter<TPayload, TProjection>(
       },
     ): ResultAsync<{ versionId: VersionId; createdAt: Date }, ExequaturError> {
       const uniqueDepIds = [...new Set(input.dependencyVersionIds)];
-      const publicProjection = projectionSchema.parse(input.payload);
 
-      return runTransaction(db, async (tx) => {
-        const resource = await lockActiveResource(tx, schema, {
-          resourceId: input.resourceId,
-          ownerId: input.ownerId,
-        });
+      return new ResultAsync(
+        Promise.resolve().then(() => {
+          const publicProjection = projectionSchema.parse(input.payload);
+          return runTransaction(db, async (tx) => {
+            const resource = await lockActiveResource(tx, schema, {
+              resourceId: input.resourceId,
+              ownerId: input.ownerId,
+            });
 
-        if (resource.headVersionId !== input.expectedHeadVersionId) {
-          throw new DomainAbortError({
-            type: "conflict",
-            reason: "stale_head",
-          });
-        }
+            if (resource.headVersionId !== input.expectedHeadVersionId) {
+              throw new DomainAbortError({
+                type: "conflict",
+                reason: "stale_head",
+              });
+            }
 
-        const [inserted] = await tx
-          .insert(resourceVersions)
-          .values({
-            id: input.newVersionId,
-            resourceId: input.resourceId,
-            payload: input.payload,
-            publicProjection,
-          })
-          .returning({ createdAt: resourceVersions.createdAt });
+            const [inserted] = await tx
+              .insert(resourceVersions)
+              .values({
+                id: input.newVersionId,
+                resourceId: input.resourceId,
+                payload: input.payload,
+                publicProjection,
+              })
+              .returning({ createdAt: resourceVersions.createdAt });
 
-        if (!inserted) {
-          throw new Error("Expected inserted resource_versions row");
-        }
+            if (!inserted) {
+              throw new Error("Expected inserted resource_versions row");
+            }
 
-        if (uniqueDepIds.length > 0) {
-          await tx.insert(versionDependencyRefs).values(
-            uniqueDepIds.map((dependencyVersionId) => ({
+            if (uniqueDepIds.length > 0) {
+              await tx.insert(versionDependencyRefs).values(
+                uniqueDepIds.map((dependencyVersionId) => ({
+                  versionId: input.newVersionId,
+                  dependencyVersionId,
+                })),
+              );
+            }
+
+            await tx
+              .update(resources)
+              .set({ headVersionId: input.newVersionId })
+              .where(eq(resources.id, input.resourceId));
+
+            return {
               versionId: input.newVersionId,
-              dependencyVersionId,
-            })),
-          );
-        }
-
-        await tx
-          .update(resources)
-          .set({ headVersionId: input.newVersionId })
-          .where(eq(resources.id, input.resourceId));
-
-        return {
-          versionId: input.newVersionId,
-          createdAt: inserted.createdAt,
-        };
-      });
+              createdAt: inserted.createdAt,
+            };
+          });
+        }),
+      );
     },
 
     createPublicLink(

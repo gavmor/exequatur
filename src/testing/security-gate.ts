@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { PostgresError } from "pg-error-enum";
+import format from "pg-format";
 import postgres from "postgres";
 import { z } from "zod";
 
@@ -36,6 +37,8 @@ export interface PostgresSecurityGateOptions {
     viewerUrl: string;
   };
   schema: ExequaturSchema<GatePayload, GateProjection>;
+  /** Optional projection schema override (defaults to `GateProjectionSchema`). */
+  projectionSchema?: z.ZodType<GateProjection>;
   /** Optional suite title. */
   suiteName?: string;
 }
@@ -94,7 +97,7 @@ export function registerPostgresSecurityGate(opts: PostgresSecurityGateOptions):
 
   const writer = createExequaturWriter<GatePayload, GateProjection>({
     schema,
-    projectionSchema: GateProjectionSchema,
+    projectionSchema: opts.projectionSchema ?? GateProjectionSchema,
   });
   const reader = createExequaturReader<GateProjection>(schema);
 
@@ -274,22 +277,26 @@ export function registerPostgresSecurityGate(opts: PostgresSecurityGateOptions):
     });
 
     // -----------------------------------------------------------------------
-    // 7.16: Definer audit, empty search_path, private payload isolation
+    // 7.16: Definer audit, empty search_path, row_security=off, payload isolation
     // -----------------------------------------------------------------------
-    test("7.16: audits definer owner, search_path, payload denial, and allowlisted projection", async () => {
+    test("7.16: audits definer owner, search_path, row_security=off, payload denial, and allowlisted projection", async () => {
       await seedBaseFixture();
 
       const [fn] = await adminSql<
         {
           owner: string;
           is_security_definer: boolean;
+          volatility: string;
           config: string[] | null;
+          definer_schema_create: boolean;
         }[]
       >`
         SELECT
           pg_get_userbyid(p.proowner) AS owner,
           p.prosecdef AS is_security_definer,
-          p.proconfig AS config
+          p.provolatile::text AS volatility,
+          p.proconfig AS config,
+          has_schema_privilege(${definerRole}, ${pub}, 'CREATE') AS definer_schema_create
         FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
         WHERE n.nspname = ${pub}
@@ -298,9 +305,12 @@ export function registerPostgresSecurityGate(opts: PostgresSecurityGateOptions):
 
       expect(fn?.owner).toBe(definerRole);
       expect(fn?.is_security_definer).toBe(true);
+      expect(fn?.volatility).toBe("s");
       expect(
         fn?.config?.some((entry) => entry === 'search_path=""' || entry === "search_path="),
       ).toBe(true);
+      expect(fn?.config).toContain("row_security=off");
+      expect(fn?.definer_schema_create).toBe(false);
 
       const [privs] = await adminSql<
         {
@@ -309,9 +319,9 @@ export function registerPostgresSecurityGate(opts: PostgresSecurityGateOptions):
         }[]
       >`
         SELECT
-          has_column_privilege(${definerRole}, ${`${pub}.resource_versions`}, 'payload', 'SELECT')
+          has_column_privilege(${definerRole}, ${`${format.ident(pub)}.resource_versions`}, 'payload', 'SELECT')
             AS can_read_payload,
-          has_column_privilege(${definerRole}, ${`${pub}.resource_versions`}, 'public_projection', 'SELECT')
+          has_column_privilege(${definerRole}, ${`${format.ident(pub)}.resource_versions`}, 'public_projection', 'SELECT')
             AS can_read_projection
       `;
       expect(privs).toEqual({
@@ -319,9 +329,10 @@ export function registerPostgresSecurityGate(opts: PostgresSecurityGateOptions):
         can_read_projection: true,
       });
 
-      const rawRows = await viewerSql.unsafe(`SELECT * FROM ${pub}.get_public_projection($1)`, [
-        "hash-1",
-      ]);
+      const rawRows = await viewerSql.unsafe(
+        `SELECT * FROM ${format.ident(pub)}.get_public_projection($1)`,
+        ["hash-1"],
+      );
       expect(rawRows).toHaveLength(1);
       expect(Object.keys(rawRows[0] ?? {})).toEqual(["public_projection"]);
       expect(rawRows[0]?.public_projection).toEqual({ title: "Public View" });
@@ -331,40 +342,47 @@ export function registerPostgresSecurityGate(opts: PostgresSecurityGateOptions):
     });
 
     // -----------------------------------------------------------------------
-    // 7.17: Complete reference visibility, dangling FK, & fail-closed RLS fixture
+    // 7.17: Complete reference visibility, dangling FK, & fail-closed RLS abort (42501)
     // -----------------------------------------------------------------------
-    test("7.17: gives definer full ref visibility, fails closed if entitlement row is hidden, and blocks dangling FKs", async () => {
+    test("7.17: gives definer full ref visibility, fails closed (42501) if RLS is enabled on refs or entitlements, and blocks dangling FKs", async () => {
       await seedBaseFixture({ redistributionEnabled: true });
 
-      const [rlsCheck] = await adminSql<{ relrowsecurity: boolean }[]>`
-        SELECT c.relrowsecurity
+      const refsTable = `${format.ident(pub)}.version_dependency_refs`;
+      const depsTable = `${format.ident(ent)}.dependency_versions`;
+
+      // 1. Confirm RLS is off on both tables and definer holds column SELECT on refs
+      const rlsRows = await adminSql<{ relname: string; relrowsecurity: boolean }[]>`
+        SELECT c.relname, c.relrowsecurity
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = ${pub}
-          AND c.relname = 'version_dependency_refs'
+        WHERE (n.nspname = ${pub} AND c.relname = 'version_dependency_refs')
+           OR (n.nspname = ${ent} AND c.relname = 'dependency_versions')
       `;
-      expect(rlsCheck?.relrowsecurity).toBe(false);
+      expect(rlsRows).toHaveLength(2);
+      expect(rlsRows.every((r) => !r.relrowsecurity)).toBe(true);
 
-      const [adminRefCount] = await adminSql<{ count: number }[]>`
-        SELECT count(*)::int AS count
-        FROM ${adminSql(pub)}.version_dependency_refs
+      const [refPrivs] = await adminSql<
+        {
+          can_read_version_id: boolean;
+          can_read_dep_id: boolean;
+        }[]
+      >`
+        SELECT
+          has_column_privilege(${definerRole}, ${refsTable}, 'version_id', 'SELECT')
+            AS can_read_version_id,
+          has_column_privilege(${definerRole}, ${refsTable}, 'dependency_version_id', 'SELECT')
+            AS can_read_dep_id
       `;
-      const definerRefCount = await adminSql.begin(async (tx) => {
-        await tx.unsafe(`SET LOCAL ROLE ${definerRole}`);
-        const [row] = await tx<{ count: number }[]>`
-          SELECT count(*)::int AS count
-          FROM ${tx(pub)}.version_dependency_refs
-        `;
-        return row?.count;
+      expect(refPrivs).toEqual({
+        can_read_version_id: true,
+        can_read_dep_id: true,
       });
-      expect(definerRefCount).toBe(adminRefCount?.count);
-      expect(definerRefCount).toBe(1);
 
-      // Normal FK prevents dangling references
+      // 2. Normal FK prevents dangling references
       let fkErr: unknown;
       try {
         await adminSql.unsafe(
-          `INSERT INTO ${pub}.version_dependency_refs (version_id, dependency_version_id) VALUES ($1, $2)`,
+          `INSERT INTO ${refsTable} (version_id, dependency_version_id) VALUES ($1, $2)`,
           ["res-1-v1", "non-existent-dep"],
         );
       } catch (err) {
@@ -372,28 +390,24 @@ export function registerPostgresSecurityGate(opts: PostgresSecurityGateOptions):
       }
       expect(getPgErrorCode(fkErr)).toBe(PostgresError.FOREIGN_KEY_VIOLATION);
 
-      // Isolated fault fixture: hide entitlement row from NOBYPASSRLS definer while ref remains visible
-      try {
-        await adminSql.unsafe(`ALTER TABLE ${ent}.dependency_versions ENABLE ROW LEVEL SECURITY`);
+      // 3. Fault fixtures: enabling RLS on EITHER table aborts with 42501 under SET row_security = off
+      for (const table of [refsTable, depsTable]) {
+        try {
+          await adminSql.unsafe(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`);
 
-        const visibility = await adminSql.begin(async (tx) => {
-          await tx.unsafe(`SET LOCAL ROLE ${definerRole}`);
-          const [refsRow] = await tx<{ count: number }[]>`
-            SELECT count(*)::int AS count FROM ${tx(pub)}.version_dependency_refs
-          `;
-          const [depsRow] = await tx<{ count: number }[]>`
-            SELECT count(*)::int AS count FROM ${tx(ent)}.dependency_versions
-          `;
-          return { refs: refsRow?.count, deps: depsRow?.count };
-        });
-        expect(visibility).toEqual({ refs: 1, deps: 0 });
-
-        const denied = await reader.getPublicProjection(viewerDb, "hash-1" as TokenHash);
-        expect(denied).toBeNull();
-      } finally {
-        await adminSql.unsafe(`ALTER TABLE ${ent}.dependency_versions DISABLE ROW LEVEL SECURITY`);
+          let caught: unknown;
+          try {
+            await reader.getPublicProjection(viewerDb, "hash-1" as TokenHash);
+          } catch (err) {
+            caught = err;
+          }
+          expect(getPgErrorCode(caught)).toBe(PostgresError.INSUFFICIENT_PRIVILEGE);
+        } finally {
+          await adminSql.unsafe(`ALTER TABLE ${table} DISABLE ROW LEVEL SECURITY`);
+        }
       }
 
+      // Clean recovery once RLS is disabled again
       expect(await reader.getPublicProjection(viewerDb, "hash-1" as TokenHash)).toEqual({
         title: "Public View",
       });

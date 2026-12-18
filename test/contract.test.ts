@@ -16,7 +16,7 @@ registerContractSuite({
   async createDb() {
     const client = new PGlite();
     await client.exec(schema.generateTablesDdl());
-    await client.exec(schema.generateSecurityDdl());
+    await client.exec(`BEGIN;\n${schema.generateSecurityDdl()}\nCOMMIT;`);
     return {
       db: drizzle(client),
       close: () => client.close(),

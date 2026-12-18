@@ -27,9 +27,9 @@ describe("edge cases: mixed-case DDL, schema-free reader, fail-fast projectionSc
     const client = new PGlite();
     try {
       await client.exec(schema.generateTablesDdl());
-      // Run twice to confirm idempotency of pg_namespace lookup + role creation
-      await client.exec(schema.generateSecurityDdl());
-      await client.exec(schema.generateSecurityDdl());
+      // Run twice inside transactions to confirm idempotency of pg_namespace lookup + PG16 bracket
+      await client.exec(`BEGIN;\n${schema.generateSecurityDdl()}\nCOMMIT;`);
+      await client.exec(`BEGIN;\n${schema.generateSecurityDdl()}\nCOMMIT;`);
 
       const db = drizzle(client);
       const writer = createExequaturWriter({
@@ -77,7 +77,7 @@ describe("edge cases: mixed-case DDL, schema-free reader, fail-fast projectionSc
     const client = new PGlite();
     try {
       await client.exec(schema.generateTablesDdl());
-      await client.exec(schema.generateSecurityDdl());
+      await client.exec(`BEGIN;\n${schema.generateSecurityDdl()}\nCOMMIT;`);
 
       const db = drizzle(client);
       const reader = createExequaturReader<{ title: string }>();
@@ -106,24 +106,24 @@ describe("edge cases: mixed-case DDL, schema-free reader, fail-fast projectionSc
       },
     } as unknown as PgDbOrTx;
 
-    expect(() =>
-      writer.saveVersion(spyDb, {
-        ownerId: "owner-a" as OwnerId,
-        resourceId: "res-1" as ResourceId,
-        expectedHeadVersionId: "v1" as VersionId,
-        newVersionId: "v2" as VersionId,
-        // Invalid payload: empty title fails z.string().min(1)
-        payload: { title: "" },
-        dependencyVersionIds: [],
-      }),
-    ).toThrow();
+    // Does not throw synchronously — keeps ResultAsync chaining safe without opening a DB tx
+    const invalidResult = writer.saveVersion(spyDb, {
+      ownerId: "owner-a" as OwnerId,
+      resourceId: "res-1" as ResourceId,
+      expectedHeadVersionId: "v1" as VersionId,
+      newVersionId: "v2" as VersionId,
+      // Invalid payload: empty title fails z.string().min(1)
+      payload: { title: "" },
+      dependencyVersionIds: [],
+    });
+    await expect(Promise.resolve(invalidResult)).rejects.toThrow();
     expect(transactionOpened).toBe(false);
 
     // Confirm .transform() reshapes the persisted projection on valid payload
     const client = new PGlite();
     try {
       await client.exec(schema.generateTablesDdl());
-      await client.exec(schema.generateSecurityDdl());
+      await client.exec(`BEGIN;\n${schema.generateSecurityDdl()}\nCOMMIT;`);
       const db = drizzle(client);
 
       await db.insert(schema.tables.resources).values({

@@ -7,6 +7,66 @@ export interface ResolvedSchemaConfig {
   viewerRole: string;
 }
 
+export interface FunctionReplacementOptions {
+  /** Optional single-line SQL comment marker (useful in migration lifecycle tests). */
+  commentMarker?: string;
+}
+
+function buildPublicProjectionFunctionSql(
+  cfg: ResolvedSchemaConfig,
+  options?: FunctionReplacementOptions,
+): string {
+  const ent = format.ident(cfg.entitlementSchema);
+  const pub = format.ident(cfg.publicationSchema);
+
+  let markerLine = "";
+  if (options?.commentMarker !== undefined) {
+    if (options.commentMarker.includes("$$")) {
+      throw new Error('commentMarker must not contain "$$"');
+    }
+    const safeMarker = options.commentMarker.replace(/[\r\n]+/g, " ").trim();
+    if (safeMarker.length > 0) {
+      markerLine = `  -- ${safeMarker}\n`;
+    }
+  }
+
+  return `CREATE OR REPLACE FUNCTION ${pub}.get_public_projection(p_token_hash TEXT)
+RETURNS TABLE (public_projection JSONB)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+SET row_security = off
+AS $$
+${markerLine}  SELECT rv.public_projection
+  FROM ${pub}.public_links AS pl
+  JOIN ${pub}.resources AS res
+    ON res.id = pl.resource_id
+  JOIN ${pub}.publications AS p
+    ON p.id = pl.current_publication_id
+   AND p.link_id = pl.id
+   AND p.resource_id = pl.resource_id
+  JOIN ${pub}.resource_versions AS rv
+    ON rv.id = p.version_id
+   AND rv.resource_id = pl.resource_id
+  WHERE pl.token_hash = p_token_hash
+    AND pl.revoked_at IS NULL
+    AND res.deleted_at IS NULL
+    AND NOT EXISTS (
+      SELECT 1
+      FROM ${pub}.version_dependency_refs AS r
+      LEFT JOIN ${ent}.dependency_versions AS dv
+        ON dv.id = r.dependency_version_id
+      WHERE r.version_id = rv.id
+        AND (
+          dv.id IS NULL
+          OR (dv.owner_id <> res.owner_id AND dv.redistribution_enabled = FALSE)
+        )
+    )
+  LIMIT 1;
+$$;`;
+}
+
 /**
  * Emits idempotent SQL for the base schemas, tables, indexes, and immediate FKs
  * matching the Drizzle definitions in `createExequaturSchema()`. Useful for
@@ -80,6 +140,10 @@ CREATE TABLE IF NOT EXISTS ${pub}.publications (
 `.trim();
 }
 
+/**
+ * Repeatable PG16+ bootstrap DDL. Must run inside a migration transaction
+ * so `SET LOCAL ROLE` and the temporary `GRANT`/`REVOKE` bracket are atomic.
+ */
 export function buildSecurityDdl(cfg: ResolvedSchemaConfig): string {
   const ent = format.ident(cfg.entitlementSchema);
   const pub = format.ident(cfg.publicationSchema);
@@ -124,48 +188,9 @@ BEGIN
 END
 $$;
 
--- 3. Capability-bound SECURITY DEFINER function (fail-closed)
-CREATE OR REPLACE FUNCTION ${pub}.get_public_projection(p_token_hash TEXT)
-RETURNS TABLE (public_projection JSONB)
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path = ''
-AS $$
-  SELECT rv.public_projection
-  FROM ${pub}.public_links AS pl
-  JOIN ${pub}.resources AS res
-    ON res.id = pl.resource_id
-  JOIN ${pub}.publications AS p
-    ON p.id = pl.current_publication_id
-   AND p.link_id = pl.id
-   AND p.resource_id = pl.resource_id
-  JOIN ${pub}.resource_versions AS rv
-    ON rv.id = p.version_id
-   AND rv.resource_id = pl.resource_id
-  WHERE pl.token_hash = p_token_hash
-    AND pl.revoked_at IS NULL
-    AND res.deleted_at IS NULL
-    AND NOT EXISTS (
-      SELECT 1
-      FROM ${pub}.version_dependency_refs AS r
-      LEFT JOIN ${ent}.dependency_versions AS dv
-        ON dv.id = r.dependency_version_id
-      WHERE r.version_id = rv.id
-        AND (
-          dv.id IS NULL
-          OR (dv.owner_id <> res.owner_id AND dv.redistribution_enabled = FALSE)
-        )
-    )
-  LIMIT 1;
-$$;
-
-ALTER FUNCTION ${pub}.get_public_projection(TEXT) OWNER TO ${definer};
-
--- 4. Minimal grants (public_viewer gets zero table grants)
+-- 3. Minimal schema & column grants before compiling the function as definer
 REVOKE ALL ON SCHEMA ${ent}, ${pub} FROM PUBLIC, ${viewer}, ${definer};
 REVOKE ALL ON ALL TABLES IN SCHEMA ${ent}, ${pub} FROM PUBLIC, ${viewer}, ${definer};
-REVOKE ALL ON FUNCTION ${pub}.get_public_projection(TEXT) FROM PUBLIC, ${viewer}, ${definer};
 
 GRANT USAGE ON SCHEMA ${ent}, ${pub} TO ${definer};
 GRANT SELECT (id, owner_id, redistribution_enabled)
@@ -182,6 +207,47 @@ GRANT SELECT (id, link_id, resource_id, version_id)
   ON ${pub}.publications TO ${definer};
 
 GRANT USAGE ON SCHEMA ${pub} TO ${viewer};
+
+-- 4. Repeatable PG16+ NOSUPERUSER CREATEROLE bracket for creating/replacing get_public_projection()
+GRANT CREATE ON SCHEMA ${pub} TO ${definer};
+GRANT ${definer} TO CURRENT_USER WITH INHERIT FALSE, SET TRUE;
+
+SET LOCAL ROLE ${definer};
+
+${buildPublicProjectionFunctionSql(cfg)}
+
+REVOKE ALL ON FUNCTION ${pub}.get_public_projection(TEXT) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION ${pub}.get_public_projection(TEXT) TO ${viewer};
+
+RESET ROLE;
+
+REVOKE ${definer} FROM CURRENT_USER;
+REVOKE CREATE ON SCHEMA ${pub} FROM ${definer};
+`.trim();
+}
+
+/**
+ * Minimal PG16+ follow-on migration bracket for replacing `get_public_projection()`
+ * without touching ownership or `EXECUTE` grants. Must run inside a transaction.
+ */
+export function buildFollowOnReplacementDdl(
+  cfg: ResolvedSchemaConfig,
+  options?: FunctionReplacementOptions,
+): string {
+  const pub = format.ident(cfg.publicationSchema);
+  const definer = format.ident(cfg.definerRole);
+
+  return `
+GRANT CREATE ON SCHEMA ${pub} TO ${definer};
+GRANT ${definer} TO CURRENT_USER WITH INHERIT FALSE, SET TRUE;
+
+SET LOCAL ROLE ${definer};
+
+${buildPublicProjectionFunctionSql(cfg, options)}
+
+RESET ROLE;
+
+REVOKE ${definer} FROM CURRENT_USER;
+REVOKE CREATE ON SCHEMA ${pub} FROM ${definer};
 `.trim();
 }

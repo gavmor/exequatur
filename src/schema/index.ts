@@ -10,7 +10,13 @@ import {
   unique,
 } from "drizzle-orm/pg-core";
 
-import { buildSecurityDdl, buildTablesDdl, type ResolvedSchemaConfig } from "./ddl.js";
+import {
+  buildFollowOnReplacementDdl,
+  buildSecurityDdl,
+  buildTablesDdl,
+  type FunctionReplacementOptions,
+  type ResolvedSchemaConfig,
+} from "./ddl.js";
 
 export {
   DependencyIdSchema,
@@ -33,7 +39,13 @@ export type {
   TokenHash,
   VersionId,
 } from "../types.js";
-export { buildSecurityDdl, buildTablesDdl, type ResolvedSchemaConfig } from "./ddl.js";
+export {
+  buildFollowOnReplacementDdl,
+  buildSecurityDdl,
+  buildTablesDdl,
+  type FunctionReplacementOptions,
+  type ResolvedSchemaConfig,
+} from "./ddl.js";
 
 export interface ExequaturSchemaConfig {
   entitlementSchema?: string;
@@ -153,6 +165,8 @@ export function createExequaturSchema<TPayload = unknown, TProjection = unknown>
     },
     generateTablesDdl: () => buildTablesDdl(resolved),
     generateSecurityDdl: () => buildSecurityDdl(resolved),
+    generateFunctionReplacementDdl: (options?: FunctionReplacementOptions) =>
+      buildFollowOnReplacementDdl(resolved, options),
   };
 }
 

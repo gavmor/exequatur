@@ -1,0 +1,70 @@
+{
+  "name": "@gavmor/exequatur",
+  "version": "0.1.0",
+  "private": true,
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    "./schema": {
+      "types": "./dist/schema/index.d.ts",
+      "import": "./dist/schema/index.js"
+    },
+    "./writer": {
+      "types": "./dist/writer/index.d.ts",
+      "import": "./dist/writer/index.js"
+    },
+    "./reader": {
+      "types": "./dist/reader/index.d.ts",
+      "import": "./dist/reader/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "import": "./dist/testing/index.js"
+    }
+  },
+  "scripts": {
+    "build": "rm -rf dist && bun build ./src/schema/index.ts ./src/writer/index.ts ./src/reader/index.ts ./src/testing/index.ts --outdir=dist --root=src --format=esm --packages=external --external=bun:test --splitting --sourcemap=linked && bunx tsc -p tsconfig.build.json",
+    "typecheck": "bun check",
+    "test:unit": "bun test test/contract.test.ts",
+    "test:pg": "bun test test/security.test.ts",
+    "lint": "oxlint",
+    "lint:fix": "oxlint --fix",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check",
+    "verify": "bun run typecheck && bun run lint && bun run fmt:check && bun run build",
+    "prepare": "lefthook install"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3",
+    "@testcontainers/postgresql": "^12.2.3",
+    "@types/bun": "latest",
+    "drizzle-orm": "^0.45.4",
+    "lefthook": "^2.3.3",
+    "neverthrow": "^8.2.0",
+    "oxfmt": "^0.83.0",
+    "oxlint": "^1.98.0",
+    "postgres": "^4.3.0",
+    "typescript": "^7.1.2"
+  },
+  "peerDependencies": {
+    "@electric-sql/pglite": ">=0.2.0",
+    "@testcontainers/postgresql": ">=10.0.0",
+    "drizzle-orm": ">=0.38.0 <1.0.0",
+    "neverthrow": "^8.0.0",
+    "postgres": ">=3.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@electric-sql/pglite": {
+      "optional": true
+    },
+    "@testcontainers/postgresql": {
+      "optional": true
+    },
+    "postgres": {
+      "optional": true
+    }
+  }
+}

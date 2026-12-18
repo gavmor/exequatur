@@ -1,0 +1,19 @@
+pre-commit:
+  piped: true
+  jobs:
+    - name: oxlint
+      glob: "*.{js,jsx,mjs,cjs,ts,tsx,mts,cts}"
+      run: bunx oxlint --fix {staged_files}
+      stage_fixed: true
+      fail_text: "Oxlint found issues. Fix them or run `bun run lint:fix`."
+
+    - name: oxfmt
+      glob: "*.{js,jsx,mjs,cjs,ts,tsx,mts,cts,json,jsonc,css,html,md,yml,yaml}"
+      run: bunx oxfmt --no-error-on-unmatched-pattern {staged_files}
+      stage_fixed: true
+      fail_text: "Oxfmt failed to format staged files."
+
+    - name: typecheck
+      glob: "*.{ts,tsx,mts,cts}"
+      run: bun check
+      fail_text: "Typecheck failed. Run `bun run typecheck` for details."

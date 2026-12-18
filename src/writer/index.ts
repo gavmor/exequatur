@@ -1,5 +1,6 @@
-import { and, eq } from "drizzle-orm";
-import { ResultAsync, err, ok } from "neverthrow";
+import { and, eq, sql } from "drizzle-orm";
+import { errAsync, type ResultAsync } from "neverthrow";
+
 import type { ExequaturSchema } from "../schema/index.js";
 import type {
   Brand,
@@ -8,18 +9,18 @@ import type {
   ExequaturError,
   LinkId,
   OwnerId,
-  PgDbOrTx,
   PublicationId,
   ResourceId,
   TokenHash,
   VersionId,
 } from "../types.js";
-import { checkWriteEntitlement } from "./entitlement.js";
+import { assertVersionRedistributable } from "./entitlement.js";
 import {
-  lockDependenciesForShare,
-  lockDependencyForUpdate,
-  lockPublicLinkForUpdate,
-  lockResourceForUpdate,
+  DomainAbortError,
+  lockActiveResource,
+  lockPublicLink,
+  runTransaction,
+  type PgDbOrTx,
 } from "./lock.js";
 
 export type {
@@ -29,102 +30,43 @@ export type {
   ExequaturError,
   LinkId,
   OwnerId,
-  PgDbOrTx,
   PublicationId,
   ResourceId,
   TokenHash,
   VersionId,
 };
-export { checkWriteEntitlement } from "./entitlement.js";
-export type { EntitlementCheckResult } from "./entitlement.js";
+export { assertVersionRedistributable } from "./entitlement.js";
 export {
-  lockDependenciesForShare,
-  lockDependencyForUpdate,
-  lockPublicLinkForUpdate,
-  lockResourceForUpdate,
+  DomainAbortError,
+  lockActiveResource,
+  lockPublicLink,
+  runTransaction,
+  type PgDbOrTx,
 } from "./lock.js";
-
-class ExequaturRollback extends Error {
-  constructor(readonly error: ExequaturError) {
-    super(error.type);
-    this.name = "ExequaturRollback";
-  }
-}
-
-function runTransactional<T>(
-  db: PgDbOrTx,
-  fn: (tx: PgDbOrTx) => Promise<T>,
-): ResultAsync<T, ExequaturError> {
-  return new ResultAsync(
-    db
-      .transaction((tx) => fn(tx))
-      .then(
-        (value) => ok<T, ExequaturError>(value),
-        (cause: unknown) => {
-          if (cause instanceof ExequaturRollback) {
-            return err<T, ExequaturError>(cause.error);
-          }
-          throw cause;
-        },
-      ),
-  );
-}
 
 export interface ExequaturWriterConfig<TPayload, TProjection> {
   schema: ExequaturSchema<TPayload, TProjection>;
-  /** Pure host-supplied sanitizer: strips private provenance before persistence. */
+  /** Pure host-supplied sanitizer: produces the allowlisted public projection. */
   project: (payload: TPayload) => TProjection;
   /** Opt-in: omit or set false to disable explicit older-version rollbacks. */
   allowVersionRollback?: boolean;
 }
 
-export interface ExequaturWriter<TPayload, TProjection> {
-  readonly schema: ExequaturSchema<TPayload, TProjection>;
+export function createExequaturWriter<TPayload, TProjection>(
+  config: ExequaturWriterConfig<TPayload, TProjection>,
+) {
+  const { schema, project, allowVersionRollback = false } = config;
+  const {
+    dependencyVersions,
+    publications,
+    publicLinks,
+    resources,
+    resourceVersions,
+    versionDependencyRefs,
+  } = schema.tables;
 
-  saveVersion(
-    db: PgDbOrTx,
-    input: {
-      ownerId: OwnerId;
-      resourceId: ResourceId;
-      /** Pass `null` to create a new resource together with its initial version. */
-      expectedHeadVersionId: VersionId | null;
-      newVersionId: VersionId;
-      payload: TPayload;
-      dependencyVersionIds: DependencyVersionId[];
-      /** Optional display name used when creating a new resource (`expectedHeadVersionId: null`). */
-      name?: string;
-    },
-  ): ResultAsync<{ versionId: VersionId; createdAt: Date }, ExequaturError>;
-
-  createPublicLink(
-    db: PgDbOrTx,
-    input: {
-      ownerId: OwnerId;
-      resourceId: ResourceId;
-      linkId: LinkId;
-      publicationId: PublicationId;
-      tokenHash: TokenHash;
-      expectedHeadVersionId: VersionId;
-    },
-  ): ResultAsync<
-    { linkId: LinkId; publicationId: PublicationId; versionId: VersionId },
-    ExequaturError
-  >;
-
-  updatePublicLinkToNewest(
-    db: PgDbOrTx,
-    input: {
-      ownerId: OwnerId;
-      resourceId: ResourceId;
-      linkId: LinkId;
-      expectedPublicationId: PublicationId;
-      expectedHeadVersionId: VersionId;
-      newPublicationId: PublicationId;
-    },
-  ): ResultAsync<{ publicationId: PublicationId; versionId: VersionId }, ExequaturError>;
-
-  updatePublicLinkToVersion(
-    db: PgDbOrTx,
+  async function commitLinkUpdate(
+    tx: PgDbOrTx,
     input: {
       ownerId: OwnerId;
       resourceId: ResourceId;
@@ -132,97 +74,82 @@ export interface ExequaturWriter<TPayload, TProjection> {
       expectedPublicationId: PublicationId;
       targetVersionId: VersionId;
       newPublicationId: PublicationId;
-      disclosureConfirmed: true;
     },
-  ): ResultAsync<{ publicationId: PublicationId; versionId: VersionId }, ExequaturError>;
+  ) {
+    // 2. Lock public_links after resources (preserves global lock DAG)
+    const link = await lockPublicLink(tx, schema, {
+      linkId: input.linkId,
+      resourceId: input.resourceId,
+    });
 
-  revokePublicLink(
-    db: PgDbOrTx,
-    input: {
-      ownerId: OwnerId;
-      resourceId: ResourceId;
-      linkId: LinkId;
-    },
-  ): ResultAsync<{ linkId: LinkId; revokedAt: Date; alreadyRevoked: boolean }, ExequaturError>;
+    if (link.revokedAt !== null) {
+      throw new DomainAbortError({ type: "conflict", reason: "link_revoked" });
+    }
 
-  setDependencyRedistribution(
-    db: PgDbOrTx,
-    input: {
-      ownerId: OwnerId;
-      dependencyVersionId: DependencyVersionId;
-      enabled: boolean;
-    },
-  ): ResultAsync<{ dependencyVersionId: DependencyVersionId; enabled: boolean }, ExequaturError>;
+    if (link.currentPublicationId !== input.expectedPublicationId) {
+      throw new DomainAbortError({
+        type: "conflict",
+        reason: "stale_publication",
+      });
+    }
 
-  softDeleteResource(
-    db: PgDbOrTx,
-    input: {
-      ownerId: OwnerId;
-      resourceId: ResourceId;
-    },
-  ): ResultAsync<
-    { resourceId: ResourceId; deletedAt: Date; alreadyDeleted: boolean },
-    ExequaturError
-  >;
-}
+    // 3. Lock dependency_versions (ORDER BY id FOR SHARE) & enforce write gate
+    await assertVersionRedistributable(tx, schema, {
+      versionId: input.targetVersionId,
+      resourceOwnerId: input.ownerId,
+    });
 
-export function createExequaturWriter<TPayload, TProjection>(
-  config: ExequaturWriterConfig<TPayload, TProjection>,
-): ExequaturWriter<TPayload, TProjection> {
-  const { schema, project, allowVersionRollback = false } = config;
-  const {
-    dependencyVersions,
-    resources,
-    resourceVersions,
-    versionDependencyRefs,
-    publicLinks,
-    publications,
-  } = schema.tables;
+    // 4. Append immutable publication history & advance link pointer
+    await tx.insert(publications).values({
+      id: input.newPublicationId,
+      linkId: input.linkId,
+      resourceId: input.resourceId,
+      versionId: input.targetVersionId,
+    });
+
+    await tx
+      .update(publicLinks)
+      .set({ currentPublicationId: input.newPublicationId })
+      .where(and(eq(publicLinks.id, input.linkId), eq(publicLinks.resourceId, input.resourceId)));
+
+    return {
+      publicationId: input.newPublicationId,
+      versionId: input.targetVersionId,
+    };
+  }
 
   return {
     schema,
 
-    saveVersion(db, input) {
-      return runTransactional(db, async (tx) => {
-        const existing = await lockResourceForUpdate(tx, schema, input.resourceId);
+    saveVersion(
+      db: PgDbOrTx,
+      input: {
+        ownerId: OwnerId;
+        resourceId: ResourceId;
+        expectedHeadVersionId: VersionId;
+        newVersionId: VersionId;
+        payload: TPayload;
+        dependencyVersionIds: DependencyVersionId[];
+      },
+    ): ResultAsync<{ versionId: VersionId; createdAt: Date }, ExequaturError> {
+      const uniqueDepIds = [...new Set(input.dependencyVersionIds)];
 
-        if (input.expectedHeadVersionId === null) {
-          if (existing !== null) {
-            throw new ExequaturRollback({ type: "conflict", reason: "stale_head" });
-          }
-        } else {
-          if (
-            existing === null ||
-            existing.ownerId !== input.ownerId ||
-            existing.deletedAt !== null
-          ) {
-            throw new ExequaturRollback({ type: "not_found" });
-          }
-          if (existing.headVersionId !== input.expectedHeadVersionId) {
-            throw new ExequaturRollback({ type: "conflict", reason: "stale_head" });
-          }
-        }
+      return runTransaction(db, async (tx) => {
+        const resource = await lockActiveResource(tx, schema, {
+          resourceId: input.resourceId,
+          ownerId: input.ownerId,
+        });
 
-        const uniqueDeps = [
-          ...new Set(input.dependencyVersionIds),
-        ].toSorted() as DependencyVersionId[];
-        const lockedDeps = await lockDependenciesForShare(tx, schema, uniqueDeps);
-        if (lockedDeps.length !== uniqueDeps.length) {
-          throw new ExequaturRollback({ type: "not_found" });
+        if (resource.headVersionId !== input.expectedHeadVersionId) {
+          throw new DomainAbortError({
+            type: "conflict",
+            reason: "stale_head",
+          });
         }
 
         const publicProjection = project(input.payload);
 
-        if (input.expectedHeadVersionId === null) {
-          await tx.insert(resources).values({
-            id: input.resourceId,
-            ownerId: input.ownerId,
-            name: input.name ?? input.resourceId,
-            headVersionId: input.newVersionId,
-          });
-        }
-
-        const insertedVersions = await tx
+        const [inserted] = await tx
           .insert(resourceVersions)
           .values({
             id: input.newVersionId,
@@ -232,62 +159,67 @@ export function createExequaturWriter<TPayload, TProjection>(
           })
           .returning({ createdAt: resourceVersions.createdAt });
 
-        const insertedVersion = insertedVersions[0];
-        if (!insertedVersion) {
-          throw new Error("Failed to insert resource version");
+        if (!inserted) {
+          throw new Error("Expected inserted resource_versions row");
         }
 
-        if (uniqueDeps.length > 0) {
+        if (uniqueDepIds.length > 0) {
           await tx.insert(versionDependencyRefs).values(
-            uniqueDeps.map((dependencyVersionId) => ({
+            uniqueDepIds.map((dependencyVersionId) => ({
               versionId: input.newVersionId,
               dependencyVersionId,
             })),
           );
         }
 
-        if (input.expectedHeadVersionId !== null) {
-          await tx
-            .update(resources)
-            .set({ headVersionId: input.newVersionId })
-            .where(eq(resources.id, input.resourceId));
-        }
+        await tx
+          .update(resources)
+          .set({ headVersionId: input.newVersionId })
+          .where(eq(resources.id, input.resourceId));
 
         return {
           versionId: input.newVersionId,
-          createdAt: insertedVersion.createdAt,
+          createdAt: inserted.createdAt,
         };
       });
     },
 
-    createPublicLink(db, input) {
-      return runTransactional(db, async (tx) => {
-        // 1. Lock resources FOR UPDATE
-        const resource = await lockResourceForUpdate(tx, schema, input.resourceId);
-        if (
-          resource === null ||
-          resource.ownerId !== input.ownerId ||
-          resource.deletedAt !== null
-        ) {
-          throw new ExequaturRollback({ type: "not_found" });
-        }
-        if (resource.headVersionId !== input.expectedHeadVersionId) {
-          throw new ExequaturRollback({ type: "conflict", reason: "stale_head" });
-        }
-
-        // 2. Lock dependency_versions FOR SHARE & run write-gate
-        const gate = await checkWriteEntitlement(tx, schema, {
+    createPublicLink(
+      db: PgDbOrTx,
+      input: {
+        ownerId: OwnerId;
+        resourceId: ResourceId;
+        linkId: LinkId;
+        publicationId: PublicationId;
+        tokenHash: TokenHash;
+        expectedHeadVersionId: VersionId;
+      },
+    ): ResultAsync<
+      { linkId: LinkId; publicationId: PublicationId; versionId: VersionId },
+      ExequaturError
+    > {
+      return runTransaction(db, async (tx) => {
+        // 1. Lock resource & verify head CAS
+        const resource = await lockActiveResource(tx, schema, {
+          resourceId: input.resourceId,
           ownerId: input.ownerId,
-          versionId: input.expectedHeadVersionId,
         });
-        if (!gate.allowed) {
-          throw new ExequaturRollback({
-            type: "entitlement_denied",
-            dependencyVersionIds: gate.deniedDependencyVersionIds,
+
+        if (resource.headVersionId !== input.expectedHeadVersionId) {
+          throw new DomainAbortError({
+            type: "conflict",
+            reason: "stale_head",
           });
         }
 
-        // 3. Insert link (deferred FK to publications) then initial publication
+        // 2. Lock dependency_versions (FOR SHARE) & enforce write gate
+        await assertVersionRedistributable(tx, schema, {
+          versionId: resource.headVersionId,
+          resourceOwnerId: input.ownerId,
+        });
+
+        // 3. Insert public_links first (public_links_current_pub_fk is DEFERRED),
+        //    then insert publications (publications_link_resource_fk is IMMEDIATE).
         await tx.insert(publicLinks).values({
           id: input.linkId,
           resourceId: input.resourceId,
@@ -299,107 +231,78 @@ export function createExequaturWriter<TPayload, TProjection>(
           id: input.publicationId,
           linkId: input.linkId,
           resourceId: input.resourceId,
-          versionId: input.expectedHeadVersionId,
+          versionId: resource.headVersionId,
         });
 
         return {
           linkId: input.linkId,
           publicationId: input.publicationId,
-          versionId: input.expectedHeadVersionId,
+          versionId: resource.headVersionId as VersionId,
         };
       });
     },
 
-    updatePublicLinkToNewest(db, input) {
-      return runTransactional(db, async (tx) => {
-        // 1. Lock resources FOR UPDATE
-        const resource = await lockResourceForUpdate(tx, schema, input.resourceId);
-        if (
-          resource === null ||
-          resource.ownerId !== input.ownerId ||
-          resource.deletedAt !== null
-        ) {
-          throw new ExequaturRollback({ type: "not_found" });
-        }
-        if (resource.headVersionId !== input.expectedHeadVersionId) {
-          throw new ExequaturRollback({ type: "conflict", reason: "stale_head" });
-        }
-
-        // 2. Lock public_links FOR UPDATE
-        const link = await lockPublicLinkForUpdate(tx, schema, input.linkId, input.resourceId);
-        if (link === null) {
-          throw new ExequaturRollback({ type: "not_found" });
-        }
-        if (link.revokedAt !== null) {
-          throw new ExequaturRollback({ type: "conflict", reason: "link_revoked" });
-        }
-        if (link.currentPublicationId !== input.expectedPublicationId) {
-          throw new ExequaturRollback({ type: "conflict", reason: "stale_publication" });
-        }
-
-        // 3. Lock dependency_versions FOR SHARE & run write-gate
-        const gate = await checkWriteEntitlement(tx, schema, {
+    updatePublicLinkToNewest(
+      db: PgDbOrTx,
+      input: {
+        ownerId: OwnerId;
+        resourceId: ResourceId;
+        linkId: LinkId;
+        expectedPublicationId: PublicationId;
+        expectedHeadVersionId: VersionId;
+        newPublicationId: PublicationId;
+      },
+    ): ResultAsync<{ publicationId: PublicationId; versionId: VersionId }, ExequaturError> {
+      return runTransaction(db, async (tx) => {
+        // 1. Lock resource & enforce newest-at-commit CAS
+        const resource = await lockActiveResource(tx, schema, {
+          resourceId: input.resourceId,
           ownerId: input.ownerId,
-          versionId: input.expectedHeadVersionId,
         });
-        if (!gate.allowed) {
-          throw new ExequaturRollback({
-            type: "entitlement_denied",
-            dependencyVersionIds: gate.deniedDependencyVersionIds,
+
+        if (resource.headVersionId !== input.expectedHeadVersionId) {
+          throw new DomainAbortError({
+            type: "conflict",
+            reason: "stale_head",
           });
         }
 
-        await tx.insert(publications).values({
-          id: input.newPublicationId,
-          linkId: input.linkId,
+        return commitLinkUpdate(tx, {
+          ownerId: input.ownerId,
           resourceId: input.resourceId,
-          versionId: input.expectedHeadVersionId,
+          linkId: input.linkId,
+          expectedPublicationId: input.expectedPublicationId,
+          targetVersionId: resource.headVersionId as VersionId,
+          newPublicationId: input.newPublicationId,
         });
-
-        await tx
-          .update(publicLinks)
-          .set({ currentPublicationId: input.newPublicationId })
-          .where(eq(publicLinks.id, input.linkId));
-
-        return {
-          publicationId: input.newPublicationId,
-          versionId: input.expectedHeadVersionId,
-        };
       });
     },
 
-    updatePublicLinkToVersion(db, input) {
-      return runTransactional(db, async (tx) => {
-        if (!allowVersionRollback) {
-          throw new ExequaturRollback({ type: "not_found" });
-        }
-        if (input.disclosureConfirmed !== true) {
-          throw new ExequaturRollback({ type: "disclosure_required" });
-        }
+    updatePublicLinkToVersion(
+      db: PgDbOrTx,
+      input: {
+        ownerId: OwnerId;
+        resourceId: ResourceId;
+        linkId: LinkId;
+        expectedPublicationId: PublicationId;
+        targetVersionId: VersionId;
+        newPublicationId: PublicationId;
+        disclosureConfirmed: boolean;
+      },
+    ): ResultAsync<{ publicationId: PublicationId; versionId: VersionId }, ExequaturError> {
+      if (!allowVersionRollback || !input.disclosureConfirmed) {
+        return errAsync({ type: "disclosure_required" });
+      }
 
-        // 1. Lock resources FOR UPDATE
-        const resource = await lockResourceForUpdate(tx, schema, input.resourceId);
-        if (
-          resource === null ||
-          resource.ownerId !== input.ownerId ||
-          resource.deletedAt !== null
-        ) {
-          throw new ExequaturRollback({ type: "not_found" });
-        }
+      return runTransaction(db, async (tx) => {
+        // 1. Lock resource
+        await lockActiveResource(tx, schema, {
+          resourceId: input.resourceId,
+          ownerId: input.ownerId,
+        });
 
-        // 2. Lock public_links FOR UPDATE
-        const link = await lockPublicLinkForUpdate(tx, schema, input.linkId, input.resourceId);
-        if (link === null) {
-          throw new ExequaturRollback({ type: "not_found" });
-        }
-        if (link.revokedAt !== null) {
-          throw new ExequaturRollback({ type: "conflict", reason: "link_revoked" });
-        }
-        if (link.currentPublicationId !== input.expectedPublicationId) {
-          throw new ExequaturRollback({ type: "conflict", reason: "stale_publication" });
-        }
-
-        const targetVersions = await tx
+        // Verify target version belongs to this resource
+        const [version] = await tx
           .select({ id: resourceVersions.id })
           .from(resourceVersions)
           .where(
@@ -408,54 +311,46 @@ export function createExequaturWriter<TPayload, TProjection>(
               eq(resourceVersions.resourceId, input.resourceId),
             ),
           );
-        if (targetVersions.length === 0) {
-          throw new ExequaturRollback({ type: "not_found" });
+
+        if (!version) {
+          throw new DomainAbortError({ type: "not_found" });
         }
 
-        // 3. Lock dependency_versions FOR SHARE & run write-gate
-        const gate = await checkWriteEntitlement(tx, schema, {
+        return commitLinkUpdate(tx, {
           ownerId: input.ownerId,
-          versionId: input.targetVersionId,
-        });
-        if (!gate.allowed) {
-          throw new ExequaturRollback({
-            type: "entitlement_denied",
-            dependencyVersionIds: gate.deniedDependencyVersionIds,
-          });
-        }
-
-        await tx.insert(publications).values({
-          id: input.newPublicationId,
-          linkId: input.linkId,
           resourceId: input.resourceId,
-          versionId: input.targetVersionId,
+          linkId: input.linkId,
+          expectedPublicationId: input.expectedPublicationId,
+          targetVersionId: input.targetVersionId,
+          newPublicationId: input.newPublicationId,
         });
-
-        await tx
-          .update(publicLinks)
-          .set({ currentPublicationId: input.newPublicationId })
-          .where(eq(publicLinks.id, input.linkId));
-
-        return {
-          publicationId: input.newPublicationId,
-          versionId: input.targetVersionId,
-        };
       });
     },
 
-    revokePublicLink(db, input) {
-      return runTransactional(db, async (tx) => {
-        // 1. Lock resources FOR UPDATE
-        const resource = await lockResourceForUpdate(tx, schema, input.resourceId);
-        if (resource === null || resource.ownerId !== input.ownerId) {
-          throw new ExequaturRollback({ type: "not_found" });
+    revokePublicLink(
+      db: PgDbOrTx,
+      input: {
+        ownerId: OwnerId;
+        resourceId: ResourceId;
+        linkId: LinkId;
+      },
+    ): ResultAsync<{ linkId: LinkId; revokedAt: Date; alreadyRevoked: boolean }, ExequaturError> {
+      return runTransaction(db, async (tx) => {
+        // Verify ownership (intentionally allows revoking links on soft-deleted resources)
+        const [resource] = await tx
+          .select({ id: resources.id })
+          .from(resources)
+          .where(and(eq(resources.id, input.resourceId), eq(resources.ownerId, input.ownerId)));
+
+        if (!resource) {
+          throw new DomainAbortError({ type: "not_found" });
         }
 
-        // 2. Lock public_links FOR UPDATE (no entitlement check: owner may revoke blocked links)
-        const link = await lockPublicLinkForUpdate(tx, schema, input.linkId, input.resourceId);
-        if (link === null) {
-          throw new ExequaturRollback({ type: "not_found" });
-        }
+        // Only locks public_links (cannot deadlock with resources -> public_links)
+        const link = await lockPublicLink(tx, schema, {
+          linkId: input.linkId,
+          resourceId: input.resourceId,
+        });
 
         if (link.revokedAt !== null) {
           return {
@@ -465,34 +360,56 @@ export function createExequaturWriter<TPayload, TProjection>(
           };
         }
 
-        const now = new Date();
-        const updated = await tx
+        const [revoked] = await tx
           .update(publicLinks)
-          .set({ revokedAt: now })
-          .where(eq(publicLinks.id, input.linkId))
+          .set({ revokedAt: sql`now()` })
+          .where(
+            and(eq(publicLinks.id, input.linkId), eq(publicLinks.resourceId, input.resourceId)),
+          )
           .returning({ revokedAt: publicLinks.revokedAt });
 
-        const revokedAt = updated[0]?.revokedAt ?? now;
+        if (!revoked?.revokedAt) {
+          throw new Error("Expected revoked_at timestamp after update");
+        }
+
         return {
           linkId: input.linkId,
-          revokedAt,
+          revokedAt: revoked.revokedAt,
           alreadyRevoked: false,
         };
       });
     },
 
-    setDependencyRedistribution(db, input) {
-      return runTransactional(db, async (tx) => {
-        const dep = await lockDependencyForUpdate(tx, schema, input.dependencyVersionId);
-        if (dep === null || dep.ownerId !== input.ownerId) {
-          throw new ExequaturRollback({ type: "not_found" });
+    setDependencyRedistribution(
+      db: PgDbOrTx,
+      input: {
+        ownerId: OwnerId;
+        dependencyVersionId: DependencyVersionId;
+        enabled: boolean;
+      },
+    ): ResultAsync<{ dependencyVersionId: DependencyVersionId; enabled: boolean }, ExequaturError> {
+      return runTransaction(db, async (tx) => {
+        // Only locks dependency_versions (sink node of the lock DAG)
+        const [dep] = await tx
+          .select({ id: dependencyVersions.id })
+          .from(dependencyVersions)
+          .where(
+            and(
+              eq(dependencyVersions.id, input.dependencyVersionId),
+              eq(dependencyVersions.ownerId, input.ownerId),
+            ),
+          )
+          .for("update");
+
+        if (!dep) {
+          throw new DomainAbortError({ type: "not_found" });
         }
 
         await tx
           .update(dependencyVersions)
           .set({
             redistributionEnabled: input.enabled,
-            updatedAt: new Date(),
+            updatedAt: sql`now()`,
           })
           .where(eq(dependencyVersions.id, input.dependencyVersionId));
 
@@ -502,36 +419,9 @@ export function createExequaturWriter<TPayload, TProjection>(
         };
       });
     },
-
-    softDeleteResource(db, input) {
-      return runTransactional(db, async (tx) => {
-        const resource = await lockResourceForUpdate(tx, schema, input.resourceId);
-        if (resource === null || resource.ownerId !== input.ownerId) {
-          throw new ExequaturRollback({ type: "not_found" });
-        }
-
-        if (resource.deletedAt !== null) {
-          return {
-            resourceId: input.resourceId,
-            deletedAt: resource.deletedAt,
-            alreadyDeleted: true,
-          };
-        }
-
-        const now = new Date();
-        const updated = await tx
-          .update(resources)
-          .set({ deletedAt: now })
-          .where(eq(resources.id, input.resourceId))
-          .returning({ deletedAt: resources.deletedAt });
-
-        const deletedAt = updated[0]?.deletedAt ?? now;
-        return {
-          resourceId: input.resourceId,
-          deletedAt,
-          alreadyDeleted: false,
-        };
-      });
-    },
   };
 }
+
+export type ExequaturWriter<TPayload, TProjection> = ReturnType<
+  typeof createExequaturWriter<TPayload, TProjection>
+>;

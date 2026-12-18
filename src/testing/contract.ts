@@ -1,20 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { asc, eq } from "drizzle-orm";
-import type { ExequaturReader } from "../reader/index.js";
+import { asc, eq, sql } from "drizzle-orm";
+import type { ExequaturReader, PgViewerExecutor } from "../reader/index.js";
 import type { ExequaturSchema } from "../schema/index.js";
 import type {
   DependencyId,
   DependencyVersionId,
   LinkId,
   OwnerId,
-  PgDbOrTx,
-  PgViewerConnection,
   PublicationId,
   ResourceId,
   TokenHash,
   VersionId,
 } from "../types.js";
-import type { ExequaturWriter } from "../writer/index.js";
+import type { ExequaturWriter, PgDbOrTx } from "../writer/index.js";
 
 export interface ContractSuitePayloadContext {
   readonly label: string;
@@ -23,9 +21,9 @@ export interface ContractSuitePayloadContext {
 
 export interface ContractSuiteOptions<TPayload = unknown, TProjection = unknown> {
   /** Factory returning a fresh, migrated PostgreSQL/PGlite Drizzle instance per test. */
-  createDb: () => Promise<PgDbOrTx & PgViewerConnection>;
+  createDb: () => Promise<PgDbOrTx & PgViewerExecutor>;
   /** Optional cleanup hook called after each test. */
-  closeDb?: (db: PgDbOrTx & PgViewerConnection) => Promise<void>;
+  closeDb?: (db: PgDbOrTx & PgViewerExecutor) => Promise<void>;
   /** Configured writer under test. */
   writer: ExequaturWriter<TPayload, TProjection>;
   /** Configured reader under test. */
@@ -39,7 +37,7 @@ export interface ContractSuiteOptions<TPayload = unknown, TProjection = unknown>
   /** Optional assertion verifying that private metadata was stripped from the projection. */
   assertProjectionSanitized?: (projection: TProjection, ctx: ContractSuitePayloadContext) => void;
   /** Optional host HTTP adapter to verify `404` / `Cache-Control: no-store` / uniform JSON body. */
-  fetchPublicLink?: (db: PgDbOrTx & PgViewerConnection, tokenHash: TokenHash) => Promise<Response>;
+  fetchPublicLink?: (db: PgDbOrTx & PgViewerExecutor, tokenHash: TokenHash) => Promise<Response>;
   /** Optional suite title. */
   suiteName?: string;
 }
@@ -80,8 +78,14 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
   opts: ContractSuiteOptions<TPayload, TProjection>,
 ): void {
   const schema = opts.schema ?? opts.writer.schema;
-  const { dependencyVersions, publications, publicLinks, resourceVersions, versionDependencyRefs } =
-    schema.tables;
+  const {
+    dependencyVersions,
+    publications,
+    publicLinks,
+    resources,
+    resourceVersions,
+    versionDependencyRefs,
+  } = schema.tables;
   const makePayload = (opts.makePayload ?? defaultMakePayload) as (
     ctx: ContractSuitePayloadContext,
   ) => TPayload;
@@ -91,7 +95,7 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
     ctx: ContractSuitePayloadContext,
   ) => void;
 
-  async function withDb(fn: (db: PgDbOrTx & PgViewerConnection) => Promise<void>): Promise<void> {
+  async function withDb(fn: (db: PgDbOrTx & PgViewerExecutor) => Promise<void>): Promise<void> {
     const db = await opts.createDb();
     try {
       await fn(db);
@@ -121,8 +125,35 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
     });
   }
 
+  async function seedResource(
+    db: PgDbOrTx,
+    input: { id: ResourceId; ownerId: OwnerId; name?: string },
+  ): Promise<VersionId> {
+    const initVersionId = ver(`${input.id}:init`);
+    await db.insert(resources).values({
+      id: input.id,
+      ownerId: input.ownerId,
+      name: input.name ?? input.id,
+      headVersionId: initVersionId,
+    });
+    await db.insert(resourceVersions).values({
+      id: initVersionId,
+      resourceId: input.id,
+      payload: makePayload({ label: "init", privateSecret: "init-secret" }),
+      publicProjection: {} as TProjection,
+    });
+    return initVersionId;
+  }
+
+  async function softDeleteResource(db: PgDbOrTx, resourceId: ResourceId): Promise<void> {
+    await db
+      .update(resources)
+      .set({ deletedAt: sql`now()` })
+      .where(eq(resources.id, resourceId));
+  }
+
   async function assertHttpNotFound(
-    db: PgDbOrTx & PgViewerConnection,
+    db: PgDbOrTx & PgViewerExecutor,
     tokenHash: TokenHash,
   ): Promise<void> {
     if (!opts.fetchPublicLink) {
@@ -158,20 +189,22 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
           ownerId: OWNER_B,
         });
 
+        const init1 = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
         const saveRes1 = await opts.writer.saveVersion(db, {
           ownerId: OWNER_A,
           resourceId: res("res-1"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init1,
           newVersionId: ver("res-1-v1"),
           payload: makePayload({ label: "uses-v1", privateSecret: "sec-1" }),
           dependencyVersionIds: [depVer("dep-v1")],
         });
         expect(saveRes1.isOk()).toBe(true);
 
+        const init2 = await seedResource(db, { id: res("res-2"), ownerId: OWNER_A });
         const saveRes2 = await opts.writer.saveVersion(db, {
           ownerId: OWNER_A,
           resourceId: res("res-2"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init2,
           newVersionId: ver("res-2-v1"),
           payload: makePayload({ label: "uses-v2", privateSecret: "sec-2" }),
           dependencyVersionIds: [depVer("dep-v2")],
@@ -224,10 +257,11 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
           redistributionEnabled: false,
         });
 
+        const init = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
         await opts.writer.saveVersion(db, {
           ownerId: OWNER_A,
           resourceId: res("res-1"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init,
           newVersionId: ver("v1"),
           payload: makePayload({ label: "two-deps", privateSecret: "sec" }),
           dependencyVersionIds: [depVer("dep-b1"), depVer("dep-c1")],
@@ -307,10 +341,11 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
           redistributionEnabled: true,
         });
 
+        const init = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
         await opts.writer.saveVersion(db, {
           ownerId: OWNER_A,
           resourceId: res("res-1"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init,
           newVersionId: ver("v1"),
           payload: makePayload({ label: "mixed-owners", privateSecret: "sec" }),
           dependencyVersionIds: [depVer("own-disabled"), depVer("third-party-enabled")],
@@ -346,10 +381,11 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
         });
 
         // Third party (OWNER_B) publishes while enabled
+        const initB = await seedResource(db, { id: res("res-b"), ownerId: OWNER_B });
         await opts.writer.saveVersion(db, {
           ownerId: OWNER_B,
           resourceId: res("res-b"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: initB,
           newVersionId: ver("b-v1"),
           payload: makePayload({ label: "third-party", privateSecret: "sec-b" }),
           dependencyVersionIds: [depVer("shared-dep")],
@@ -372,10 +408,11 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
         });
 
         // OWNER_A publishes, updates, and reads their own resource using their disabled dependency
+        const initA = await seedResource(db, { id: res("res-a"), ownerId: OWNER_A });
         await opts.writer.saveVersion(db, {
           ownerId: OWNER_A,
           resourceId: res("res-a"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: initA,
           newVersionId: ver("a-v1"),
           payload: makePayload({ label: "owner-v1", privateSecret: "sec-a1" }),
           dependencyVersionIds: [depVer("shared-dep")],
@@ -429,10 +466,11 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
           redistributionEnabled: true,
         });
 
+        const init = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
         await opts.writer.saveVersion(db, {
           ownerId: OWNER_A,
           resourceId: res("res-1"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init,
           newVersionId: ver("v1"),
           payload: makePayload({ label: "no-deps", privateSecret: "sec" }),
           dependencyVersionIds: [],
@@ -467,10 +505,11 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
           redistributionEnabled: true,
         });
 
+        const init = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
         const saved = await opts.writer.saveVersion(db, {
           ownerId: OWNER_A,
           resourceId: res("res-1"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init,
           newVersionId: ver("v1"),
           payload: makePayload({ label: "dedup", privateSecret: "sec" }),
           dependencyVersionIds: [depVer("dep-v1"), depVer("dep-v1"), depVer("dep-v1")],
@@ -521,10 +560,11 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
           redistributionEnabled: true,
         });
 
+        const init = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
         await opts.writer.saveVersion(db, {
           ownerId: OWNER_A,
           resourceId: res("res-1"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init,
           newVersionId: ver("v1"),
           payload: makePayload({ label: "toggle-cycle", privateSecret: "sec" }),
           dependencyVersionIds: [depVer("dep-v1")],
@@ -569,10 +609,11 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
         });
 
         // Order A: revoke first, then toggle entitlement off and back on
+        const initA = await seedResource(db, { id: res("res-a"), ownerId: OWNER_A });
         await opts.writer.saveVersion(db, {
           ownerId: OWNER_A,
           resourceId: res("res-a"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: initA,
           newVersionId: ver("va-1"),
           payload: makePayload({ label: "order-a", privateSecret: "sec-a" }),
           dependencyVersionIds: [depVer("dep-v1")],
@@ -607,10 +648,11 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
         await assertHttpNotFound(db, tok("tok-a"));
 
         // Order B: disable entitlement first, then revoke blocked link, then re-enable
+        const initB = await seedResource(db, { id: res("res-b"), ownerId: OWNER_A });
         await opts.writer.saveVersion(db, {
           ownerId: OWNER_A,
           resourceId: res("res-b"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: initB,
           newVersionId: ver("vb-1"),
           payload: makePayload({ label: "order-b", privateSecret: "sec-b" }),
           dependencyVersionIds: [depVer("dep-v1")],
@@ -660,10 +702,11 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
           redistributionEnabled: true,
         });
 
+        const init = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
         await opts.writer.saveVersion(db, {
           ownerId: OWNER_A,
           resourceId: res("res-1"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init,
           newVersionId: ver("v1"),
           payload: makePayload({ label: "to-delete", privateSecret: "sec" }),
           dependencyVersionIds: [depVer("dep-v1")],
@@ -677,11 +720,7 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
           expectedHeadVersionId: ver("v1"),
         });
 
-        const del = await opts.writer.softDeleteResource(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-1"),
-        });
-        expect(del.isOk()).toBe(true);
+        await softDeleteResource(db, res("res-1"));
 
         await opts.writer.setDependencyRedistribution(db, {
           ownerId: OWNER_B,
@@ -714,10 +753,11 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
           redistributionEnabled: false,
         });
 
+        const init = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
         await opts.writer.saveVersion(db, {
           ownerId: OWNER_A,
           resourceId: res("res-1"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init,
           newVersionId: ver("v1"),
           payload: makePayload({ label: "snap-v1", privateSecret: "sec-1" }),
           dependencyVersionIds: [depVer("dep-enabled")],
@@ -793,10 +833,11 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
           redistributionEnabled: true,
         });
 
+        const init = await seedResource(db, { id: res("res-1"), ownerId: OWNER_A });
         await opts.writer.saveVersion(db, {
           ownerId: OWNER_A,
           resourceId: res("res-1"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init,
           newVersionId: ver("v1"),
           payload: makePayload({ label: "older-v1", privateSecret: "sec-1" }),
           dependencyVersionIds: [depVer("dep-old")],
@@ -868,10 +909,11 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
         });
 
         // 1. Revoked link
+        const initRev = await seedResource(db, { id: res("res-revoked"), ownerId: OWNER_A });
         await opts.writer.saveVersion(db, {
           ownerId: OWNER_A,
           resourceId: res("res-revoked"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: initRev,
           newVersionId: ver("v-rev"),
           payload: makePayload({ label: "rev", privateSecret: "sec-rev" }),
           dependencyVersionIds: [],
@@ -891,10 +933,11 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
         });
 
         // 2. Soft-deleted resource
+        const initDel = await seedResource(db, { id: res("res-deleted"), ownerId: OWNER_A });
         await opts.writer.saveVersion(db, {
           ownerId: OWNER_A,
           resourceId: res("res-deleted"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: initDel,
           newVersionId: ver("v-del"),
           payload: makePayload({ label: "del", privateSecret: "sec-del" }),
           dependencyVersionIds: [],
@@ -907,16 +950,14 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
           tokenHash: tok("tok-del"),
           expectedHeadVersionId: ver("v-del"),
         });
-        await opts.writer.softDeleteResource(db, {
-          ownerId: OWNER_A,
-          resourceId: res("res-deleted"),
-        });
+        await softDeleteResource(db, res("res-deleted"));
 
         // 3. Entitlement-blocked link
+        const initBlk = await seedResource(db, { id: res("res-blocked"), ownerId: OWNER_A });
         await opts.writer.saveVersion(db, {
           ownerId: OWNER_A,
           resourceId: res("res-blocked"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: initBlk,
           newVersionId: ver("v-blk"),
           payload: makePayload({ label: "blk", privateSecret: "sec-blk" }),
           dependencyVersionIds: [depVer("dep-block")],
@@ -963,10 +1004,11 @@ export function registerContractSuite<TPayload = unknown, TProjection = unknown>
           label: "atomic-ok",
           privateSecret: "top-secret-provenance-xyz",
         };
+        const initOk = await seedResource(db, { id: res("res-ok"), ownerId: OWNER_A });
         const saved = await opts.writer.saveVersion(db, {
           ownerId: OWNER_A,
           resourceId: res("res-ok"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: initOk,
           newVersionId: ver("v-ok"),
           payload: makePayload(ctx),
           dependencyVersionIds: [depVer("dep-2"), depVer("dep-1")],

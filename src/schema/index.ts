@@ -24,7 +24,6 @@ export type {
   ExequaturError,
   LinkId,
   OwnerId,
-  PgDbOrTx,
   PublicationId,
   ResourceId,
   TokenHash,

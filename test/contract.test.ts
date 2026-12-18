@@ -20,7 +20,7 @@ const writer = createExequaturWriter({
   project: (payload) => ({ label: payload.label }),
   allowVersionRollback: true,
 });
-const reader = createExequaturReader<SampleProjection>();
+const reader = createExequaturReader<SampleProjection>(schema);
 
 const clients = new WeakMap<object, PGlite>();
 

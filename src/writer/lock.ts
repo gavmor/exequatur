@@ -1,70 +1,93 @@
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
+import type { PgDatabase } from "drizzle-orm/pg-core";
+import { ResultAsync, err, ok } from "neverthrow";
+
 import type { ExequaturSchema } from "../schema/index.js";
-import type { DependencyVersionId, LinkId, PgDbOrTx, ResourceId } from "../types.js";
+import type { ExequaturError, LinkId, OwnerId, ResourceId } from "../types.js";
+
+// Accepts either a top-level Drizzle DB or an active transaction (SAVEPOINT)
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type PgDbOrTx = PgDatabase<any, any, any>;
+
+export class DomainAbortError extends Error {
+  readonly error: ExequaturError;
+
+  constructor(error: ExequaturError) {
+    super(error.type);
+    this.name = "DomainAbortError";
+    this.error = error;
+  }
+}
 
 /**
- * Deterministic deadlock-free lock helpers.
- *
- * All multi-table write paths MUST acquire locks strictly in this order:
- *   1. `publication.resources`           (`FOR UPDATE`)
- *   2. `publication.public_links`        (`FOR UPDATE`)
- *   3. `entitlement.dependency_versions` (`ORDER BY id ASC FOR SHARE` or `FOR UPDATE`)
+ * Drizzle only rolls back a transaction when the callback throws.
+ * Domain failures throw DomainAbortError to trigger ROLLBACK, then convert
+ * cleanly into neverthrow Err values; unexpected DB errors still reject.
  */
+export function runTransaction<T>(
+  db: PgDbOrTx,
+  fn: (tx: PgDbOrTx) => Promise<T>,
+): ResultAsync<T, ExequaturError> {
+  return new ResultAsync(
+    db
+      .transaction(async (tx) => ok<T, ExequaturError>(await fn(tx)))
+      .catch((cause: unknown) => {
+        if (cause instanceof DomainAbortError) {
+          return err<T, ExequaturError>(cause.error);
+        }
+        throw cause;
+      }),
+  );
+}
 
-export async function lockResourceForUpdate<TPayload, TProjection>(
+export async function lockActiveResource<TPayload, TProjection>(
   tx: PgDbOrTx,
   schema: ExequaturSchema<TPayload, TProjection>,
-  resourceId: ResourceId,
+  input: { resourceId: ResourceId; ownerId: OwnerId },
 ) {
   const { resources } = schema.tables;
-  const rows = await tx.select().from(resources).where(eq(resources.id, resourceId)).for("update");
-  return rows[0] ?? null;
-}
-
-export async function lockPublicLinkForUpdate<TPayload, TProjection>(
-  tx: PgDbOrTx,
-  schema: ExequaturSchema<TPayload, TProjection>,
-  linkId: LinkId,
-  resourceId: ResourceId,
-) {
-  const { publicLinks } = schema.tables;
-  const rows = await tx
-    .select()
-    .from(publicLinks)
-    .where(and(eq(publicLinks.id, linkId), eq(publicLinks.resourceId, resourceId)))
+  const [resource] = await tx
+    .select({
+      id: resources.id,
+      ownerId: resources.ownerId,
+      headVersionId: resources.headVersionId,
+    })
+    .from(resources)
+    .where(
+      and(
+        eq(resources.id, input.resourceId),
+        eq(resources.ownerId, input.ownerId),
+        isNull(resources.deletedAt),
+      ),
+    )
     .for("update");
-  return rows[0] ?? null;
-}
 
-export async function lockDependenciesForShare<TPayload, TProjection>(
-  tx: PgDbOrTx,
-  schema: ExequaturSchema<TPayload, TProjection>,
-  dependencyVersionIds: readonly DependencyVersionId[],
-) {
-  const uniqueSortedIds = [...new Set(dependencyVersionIds)].toSorted();
-  if (uniqueSortedIds.length === 0) {
-    return [];
+  if (!resource) {
+    throw new DomainAbortError({ type: "not_found" });
   }
 
-  const { dependencyVersions } = schema.tables;
-  return tx
-    .select()
-    .from(dependencyVersions)
-    .where(inArray(dependencyVersions.id, uniqueSortedIds))
-    .orderBy(asc(dependencyVersions.id))
-    .for("share");
+  return resource;
 }
 
-export async function lockDependencyForUpdate<TPayload, TProjection>(
+export async function lockPublicLink<TPayload, TProjection>(
   tx: PgDbOrTx,
   schema: ExequaturSchema<TPayload, TProjection>,
-  dependencyVersionId: DependencyVersionId,
+  input: { linkId: LinkId; resourceId: ResourceId },
 ) {
-  const { dependencyVersions } = schema.tables;
-  const rows = await tx
-    .select()
-    .from(dependencyVersions)
-    .where(eq(dependencyVersions.id, dependencyVersionId))
+  const { publicLinks } = schema.tables;
+  const [link] = await tx
+    .select({
+      id: publicLinks.id,
+      currentPublicationId: publicLinks.currentPublicationId,
+      revokedAt: publicLinks.revokedAt,
+    })
+    .from(publicLinks)
+    .where(and(eq(publicLinks.id, input.linkId), eq(publicLinks.resourceId, input.resourceId)))
     .for("update");
-  return rows[0] ?? null;
+
+  if (!link) {
+    throw new DomainAbortError({ type: "not_found" });
+  }
+
+  return link;
 }

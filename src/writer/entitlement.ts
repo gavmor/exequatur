@@ -1,60 +1,58 @@
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, inArray } from "drizzle-orm";
+
 import type { ExequaturSchema } from "../schema/index.js";
-import type { DependencyVersionId, OwnerId, PgDbOrTx, VersionId } from "../types.js";
-import { lockDependenciesForShare } from "./lock.js";
+import type { DependencyVersionId, OwnerId } from "../types.js";
+import { DomainAbortError, type PgDbOrTx } from "./lock.js";
 
-export type EntitlementCheckResult =
-  | { readonly allowed: true }
-  | { readonly allowed: false; readonly deniedDependencyVersionIds: DependencyVersionId[] };
-
-/**
- * Shared write-gate entitlement check.
- *
- * Acquires `FOR SHARE` locks in deterministic `ORDER BY id` order on every
- * dependency version pinned by `versionId`, then enforces:
- * - Same-owner dependencies are exempt from the redistribution toggle.
- * - All third-party dependencies MUST exist and have `redistribution_enabled = true`.
- */
-export async function checkWriteEntitlement<TPayload, TProjection>(
+export async function assertVersionRedistributable<TPayload, TProjection>(
   tx: PgDbOrTx,
   schema: ExequaturSchema<TPayload, TProjection>,
   input: {
-    readonly ownerId: OwnerId;
-    readonly versionId: VersionId;
+    versionId: string;
+    resourceOwnerId: OwnerId;
   },
-): Promise<EntitlementCheckResult> {
-  const { versionDependencyRefs } = schema.tables;
+): Promise<void> {
+  const { dependencyVersions, versionDependencyRefs } = schema.tables;
 
   const refs = await tx
     .select({ dependencyVersionId: versionDependencyRefs.dependencyVersionId })
     .from(versionDependencyRefs)
-    .where(eq(versionDependencyRefs.versionId, input.versionId))
-    .orderBy(asc(versionDependencyRefs.dependencyVersionId));
+    .where(eq(versionDependencyRefs.versionId, input.versionId));
 
-  if (refs.length === 0) {
-    return { allowed: true };
+  const uniqueIds = [...new Set(refs.map((r) => r.dependencyVersionId))].toSorted();
+  if (uniqueIds.length === 0) {
+    return;
   }
 
-  const refIds = refs.map((r) => r.dependencyVersionId as DependencyVersionId);
-  const lockedDeps = await lockDependenciesForShare(tx, schema, refIds);
-  const byId = new Map(lockedDeps.map((dep) => [dep.id, dep]));
+  // Deterministic ORDER BY id + FOR SHARE serializes with toggle writes cleanly
+  const deps = await tx
+    .select({
+      id: dependencyVersions.id,
+      ownerId: dependencyVersions.ownerId,
+      redistributionEnabled: dependencyVersions.redistributionEnabled,
+    })
+    .from(dependencyVersions)
+    .where(inArray(dependencyVersions.id, uniqueIds))
+    .orderBy(asc(dependencyVersions.id))
+    .for("share");
 
-  const deniedDependencyVersionIds: DependencyVersionId[] = [];
-  for (const depId of refIds) {
+  const byId = new Map(deps.map((d) => [d.id, d]));
+  const denied: DependencyVersionId[] = [];
+
+  for (const depId of uniqueIds) {
     const dep = byId.get(depId);
-    if (!dep) {
-      deniedDependencyVersionIds.push(depId);
-      continue;
-    }
-    const isSameOwner = dep.ownerId === input.ownerId;
-    if (!isSameOwner && !dep.redistributionEnabled) {
-      deniedDependencyVersionIds.push(depId);
+    const allowed =
+      dep !== undefined && (dep.ownerId === input.resourceOwnerId || dep.redistributionEnabled);
+
+    if (!allowed) {
+      denied.push(depId as DependencyVersionId);
     }
   }
 
-  if (deniedDependencyVersionIds.length > 0) {
-    return { allowed: false, deniedDependencyVersionIds };
+  if (denied.length > 0) {
+    throw new DomainAbortError({
+      type: "entitlement_denied",
+      dependencyVersionIds: denied,
+    });
   }
-
-  return { allowed: true };
 }

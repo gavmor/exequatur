@@ -14,7 +14,7 @@ import type {
   TokenHash,
   VersionId,
 } from "../types.js";
-import { createExequaturWriter } from "../writer/index.js";
+import { createExequaturWriter, type PgDbOrTx } from "../writer/index.js";
 
 export interface PostgresSecurityGateOptions<TPayload = unknown, TProjection = unknown> {
   /** PostgreSQL admin connection string (or lazy getter for Testcontainers `beforeAll`). */
@@ -107,15 +107,34 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
     definerRole,
     viewerRole,
   } = schema.config;
-  const { dependencyVersions, publications, publicLinks } = schema.tables;
+  const { dependencyVersions, publications, publicLinks, resources, resourceVersions } =
+    schema.tables;
 
   const writer = createExequaturWriter<TestPayload, TestProjection>({
     schema,
     project: (payload) => ({ label: payload.label }),
   });
-  const reader = createExequaturReader<TestProjection>({
-    publicationSchema: pubSchema,
-  });
+  const reader = createExequaturReader<TestProjection>(schema);
+
+  async function seedResource(
+    db: PgDbOrTx,
+    input: { id: ResourceId; ownerId: OwnerId },
+  ): Promise<VersionId> {
+    const initVersionId = ver(`${input.id}:init`);
+    await db.insert(resources).values({
+      id: input.id,
+      ownerId: input.ownerId,
+      name: input.id,
+      headVersionId: initVersionId,
+    });
+    await db.insert(resourceVersions).values({
+      id: initVersionId,
+      resourceId: input.id,
+      payload: { label: "init", privateSecret: "init-secret" },
+      publicProjection: { label: "init" },
+    });
+    return initVersionId;
+  }
 
   async function truncateAll(adminSql: postgres.Sql): Promise<void> {
     await adminSql.unsafe(`
@@ -154,11 +173,11 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
   describe(opts.suiteName ?? "@gavmor/exequatur Postgres security gate (Cases 7.15–7.20)", () => {
     test("7.15: public_viewer gets 42501 on bare table reads, has no elevated roles, and can execute capability function", async () => {
       await withClients(async ({ adminSql, viewerSql, adminDb, viewerDb }) => {
-        // Seed a valid active link
+        const init = await seedResource(adminDb, { id: res("res-1"), ownerId: owner("owner-a") });
         await writer.saveVersion(adminDb, {
           ownerId: owner("owner-a"),
           resourceId: res("res-1"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init,
           newVersionId: ver("v1"),
           payload: { label: "public-ok", privateSecret: "secret-715" },
           dependencyVersionIds: [],
@@ -172,7 +191,6 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           expectedHeadVersionId: ver("v1"),
         });
 
-        // Every bare table read as public_viewer must fail with 42501
         const protectedTables = [
           `${pubSchema}.resource_versions`,
           `${pubSchema}.resources`,
@@ -192,7 +210,6 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           expect(getPgErrorCode(caught)).toBe("42501");
         }
 
-        // Role attributes and memberships: least privilege only
         const [roleInfo] = await adminSql<
           {
             rolsuper: boolean;
@@ -202,10 +219,10 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
             rolinherit: boolean;
           }[]
         >`
-            SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolinherit
-            FROM pg_roles
-            WHERE rolname = ${viewerRole}
-          `;
+          SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolinherit
+          FROM pg_roles
+          WHERE rolname = ${viewerRole}
+        `;
         expect(roleInfo).toEqual({
           rolsuper: false,
           rolbypassrls: false,
@@ -215,15 +232,14 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
         });
 
         const memberships = await adminSql<{ granted_role: string }[]>`
-            SELECT r.rolname AS granted_role
-            FROM pg_auth_members m
-            JOIN pg_roles r ON r.oid = m.roleid
-            JOIN pg_roles member ON member.oid = m.member
-            WHERE member.rolname = ${viewerRole}
-          `;
+          SELECT r.rolname AS granted_role
+          FROM pg_auth_members m
+          JOIN pg_roles r ON r.oid = m.roleid
+          JOIN pg_roles member ON member.oid = m.member
+          WHERE member.rolname = ${viewerRole}
+        `;
         expect([...memberships]).toEqual([]);
 
-        // Capability function succeeds as public_viewer
         const projection = await reader.getPublicProjection(viewerDb, tok("tok-715"));
         expect(projection).toEqual({ label: "public-ok" });
       });
@@ -238,39 +254,41 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
             proconfig: string[] | null;
           }[]
         >`
-            SELECT
-              pg_get_userbyid(p.proowner) AS owner_name,
-              p.prosecdef,
-              p.proconfig
-            FROM pg_proc p
-            JOIN pg_namespace n ON n.oid = p.pronamespace
-            WHERE n.nspname = ${pubSchema}
-              AND p.proname = 'get_public_projection'
-          `;
+          SELECT
+            pg_get_userbyid(p.proowner) AS owner_name,
+            p.prosecdef,
+            p.proconfig
+          FROM pg_proc p
+          JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = ${pubSchema}
+            AND p.proname = 'get_public_projection'
+        `;
         expect(proc?.owner_name).toBe(definerRole);
         expect(proc?.prosecdef).toBe(true);
         expect(
           proc?.proconfig?.some((entry) => entry === "search_path=" || entry === 'search_path=""'),
         ).toBe(true);
 
-        // Definer cannot read private `payload`, only `public_projection`
         const [privs] = await adminSql<
           { can_read_payload: boolean; can_read_projection: boolean }[]
         >`
-            SELECT
-              has_column_privilege(${definerRole}, ${`${pubSchema}.resource_versions`}, 'payload', 'SELECT') AS can_read_payload,
-              has_column_privilege(${definerRole}, ${`${pubSchema}.resource_versions`}, 'public_projection', 'SELECT') AS can_read_projection
-          `;
+          SELECT
+            has_column_privilege(${definerRole}, ${`${pubSchema}.resource_versions`}, 'payload', 'SELECT') AS can_read_payload,
+            has_column_privilege(${definerRole}, ${`${pubSchema}.resource_versions`}, 'public_projection', 'SELECT') AS can_read_projection
+        `;
         expect(privs).toEqual({
           can_read_payload: false,
           can_read_projection: true,
         });
 
-        // Call function directly as public_viewer and verify exact shape
+        const init = await seedResource(adminDb, {
+          id: res("res-716"),
+          ownerId: owner("owner-a"),
+        });
         await writer.saveVersion(adminDb, {
           ownerId: owner("owner-a"),
           resourceId: res("res-716"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init,
           newVersionId: ver("v-716"),
           payload: { label: "allowlisted-only", privateSecret: "never-leak-716" },
           dependencyVersionIds: [],
@@ -306,10 +324,14 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           redistributionEnabled: true,
         });
 
+        const init = await seedResource(adminDb, {
+          id: res("res-717"),
+          ownerId: owner("owner-a"),
+        });
         await writer.saveVersion(adminDb, {
           ownerId: owner("owner-a"),
           resourceId: res("res-717"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init,
           newVersionId: ver("v-717"),
           payload: { label: "fail-closed", privateSecret: "sec-717" },
           dependencyVersionIds: [depVer("dep-717")],
@@ -323,14 +345,13 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           expectedHeadVersionId: ver("v-717"),
         });
 
-        // 1. Verify definer sees the complete reference set (no RLS hiding refs)
         const [rlsInfo] = await adminSql<{ relrowsecurity: boolean }[]>`
-            SELECT c.relrowsecurity
-            FROM pg_class c
-            JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = ${pubSchema}
-              AND c.relname = 'version_dependency_refs'
-          `;
+          SELECT c.relrowsecurity
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = ${pubSchema}
+            AND c.relname = 'version_dependency_refs'
+        `;
         expect(rlsInfo?.relrowsecurity).toBe(false);
 
         const [adminCount] = await adminSql.unsafe<{ count: string }[]>(
@@ -346,7 +367,6 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
         expect(definerCount).toBe(adminCount?.count);
         expect(Number(definerCount)).toBe(1);
 
-        // 2. Normal FK prevents dangling references
         let fkErr: unknown;
         try {
           await adminSql.unsafe(
@@ -358,14 +378,12 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
         }
         expect(getPgErrorCode(fkErr)).toBe("23503");
 
-        // 3. Isolated fault fixture: leave reference visible to definer, hide entitlement row via RLS
         expect(await reader.getPublicProjection(viewerDb, tok("tok-717"))).toEqual({
           label: "fail-closed",
         });
 
         await adminSql.unsafe(`ALTER TABLE ${ent}.dependency_versions ENABLE ROW LEVEL SECURITY`);
         try {
-          // Confirm definer sees the reference but 0 entitlement rows
           const visibility = await adminSql.begin(async (tx) => {
             await tx.unsafe(`SET LOCAL ROLE ${definerRole}`);
             const [refsRow] = await tx.unsafe<{ count: string }[]>(
@@ -378,7 +396,6 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           });
           expect(visibility).toEqual({ refs: 1, deps: 0 });
 
-          // Capability function MUST fail closed (0 rows)
           expect(await reader.getPublicProjection(viewerDb, tok("tok-717"))).toBeNull();
         } finally {
           await adminSql.unsafe(
@@ -386,7 +403,6 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           );
         }
 
-        // Restored once fault fixture is cleared
         expect(await reader.getPublicProjection(viewerDb, tok("tok-717"))).toEqual({
           label: "fail-closed",
         });
@@ -395,11 +411,11 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
 
     test("7.18: deferred composite FK rejects cross-link/cross-resource pointers at COMMIT (23503); cross-resource publication insert fails FK", async () => {
       await withClients(async ({ adminSql, adminDb }) => {
-        // Seed Resource 1 with two links, and Resource 2 with one link
+        const init1 = await seedResource(adminDb, { id: res("res-1"), ownerId: owner("owner-a") });
         await writer.saveVersion(adminDb, {
           ownerId: owner("owner-a"),
           resourceId: res("res-1"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init1,
           newVersionId: ver("res-1-v1"),
           payload: { label: "r1", privateSecret: "s1" },
           dependencyVersionIds: [],
@@ -421,10 +437,11 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           expectedHeadVersionId: ver("res-1-v1"),
         });
 
+        const init2 = await seedResource(adminDb, { id: res("res-2"), ownerId: owner("owner-a") });
         await writer.saveVersion(adminDb, {
           ownerId: owner("owner-a"),
           resourceId: res("res-2"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init2,
           newVersionId: ver("res-2-v1"),
           payload: { label: "r2", privateSecret: "s2" },
           dependencyVersionIds: [],
@@ -438,7 +455,7 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           expectedHeadVersionId: ver("res-2-v1"),
         });
 
-        // A. Point link-1a at link-1b's publication (different link, SAME resource) -> fails at COMMIT with 23503
+        // A. Different link, SAME resource -> fails at COMMIT with 23503
         const connA = await adminSql.reserve();
         let commitAttemptedA = false;
         try {
@@ -462,7 +479,7 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           connA.release();
         }
 
-        // B. Point link-1a at link-2a's publication (DIFFERENT resource) -> fails at COMMIT with 23503
+        // B. DIFFERENT resource -> fails at COMMIT with 23503
         const connB = await adminSql.reserve();
         let commitAttemptedB = false;
         try {
@@ -486,7 +503,7 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           connB.release();
         }
 
-        // C. Attempt to insert a publication referencing a version from the wrong resource -> immediate 23503
+        // C. Cross-resource publication insert -> immediate 23503
         let insertErr: unknown;
         try {
           await adminSql.unsafe(
@@ -513,8 +530,8 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
         const viewerDb = drizzle(viewerSql);
 
         const pidRows = await conn2Sql<{ pid: number }[]>`
-            SELECT pg_backend_pid() AS pid
-          `;
+          SELECT pg_backend_pid() AS pid
+        `;
         const pid2 = pidRows[0]?.pid;
         if (pid2 === undefined) {
           throw new Error("Failed to read pg_backend_pid()");
@@ -528,10 +545,14 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           ownerId: owner("owner-b"),
           redistributionEnabled: true,
         });
+        const init1 = await seedResource(observerDb, {
+          id: res("res-1"),
+          ownerId: owner("owner-a"),
+        });
         await writer.saveVersion(observerDb, {
           ownerId: owner("owner-a"),
           resourceId: res("res-1"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init1,
           newVersionId: ver("v1"),
           payload: { label: "pub-first", privateSecret: "s" },
           dependencyVersionIds: [depVer("dep-1")],
@@ -575,10 +596,14 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           ownerId: owner("owner-b"),
           redistributionEnabled: true,
         });
+        const init2 = await seedResource(observerDb, {
+          id: res("res-2"),
+          ownerId: owner("owner-a"),
+        });
         await writer.saveVersion(observerDb, {
           ownerId: owner("owner-a"),
           resourceId: res("res-2"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init2,
           newVersionId: ver("v2"),
           payload: { label: "disable-first", privateSecret: "s" },
           dependencyVersionIds: [depVer("dep-2")],
@@ -629,10 +654,14 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           ownerId: owner("owner-b"),
           redistributionEnabled: true,
         });
+        const init3 = await seedResource(observerDb, {
+          id: res("res-3"),
+          ownerId: owner("owner-a"),
+        });
         await writer.saveVersion(observerDb, {
           ownerId: owner("owner-a"),
           resourceId: res("res-3"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init3,
           newVersionId: ver("v3-1"),
           payload: { label: "v3-1", privateSecret: "s" },
           dependencyVersionIds: [],
@@ -692,10 +721,14 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           ownerId: owner("owner-b"),
           redistributionEnabled: true,
         });
+        const init4 = await seedResource(observerDb, {
+          id: res("res-4"),
+          ownerId: owner("owner-a"),
+        });
         await writer.saveVersion(observerDb, {
           ownerId: owner("owner-a"),
           resourceId: res("res-4"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init4,
           newVersionId: ver("v4-1"),
           payload: { label: "v4-1", privateSecret: "s" },
           dependencyVersionIds: [],
@@ -779,10 +812,14 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           ownerId: owner("owner-b"),
           redistributionEnabled: true,
         });
+        const init = await seedResource(adminDb, {
+          id: res("res-720"),
+          ownerId: owner("owner-a"),
+        });
         await writer.saveVersion(adminDb, {
           ownerId: owner("owner-a"),
           resourceId: res("res-720"),
-          expectedHeadVersionId: null,
+          expectedHeadVersionId: init,
           newVersionId: ver("v-720"),
           payload: { label: "snapshot-test", privateSecret: "sec-720" },
           dependencyVersionIds: [depVer("dep-720")],
@@ -800,10 +837,8 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
         const snapDisable = await viewerSql.reserve();
         try {
           await snapDisable.unsafe("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ");
-          // First statement establishes the transaction's snapshot
           await snapDisable.unsafe("SELECT 1");
 
-          // Commit disable on admin connection
           const disabled = await writer.setDependencyRedistribution(adminDb, {
             ownerId: owner("owner-b"),
             dependencyVersionId: depVer("dep-720"),
@@ -811,7 +846,6 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           });
           expect(disabled.isOk()).toBe(true);
 
-          // Existing snapshot may complete and still sees the pre-commit state
           const preCommitRows = await snapDisable.unsafe(
             `SELECT public_projection FROM ${pubSchema}.get_public_projection($1)`,
             [tok("tok-720")],
@@ -819,14 +853,12 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           expect(preCommitRows).toHaveLength(1);
           expect(preCommitRows[0]?.public_projection).toEqual({ label: "snapshot-test" });
 
-          // Fresh read statement started after commit returns zero rows
           expect(await reader.getPublicProjection(viewerDb, tok("tok-720"))).toBeNull();
         } finally {
           await snapDisable.unsafe("COMMIT").catch(() => undefined);
           snapDisable.release();
         }
 
-        // Re-enable for revoke sub-case
         await writer.setDependencyRedistribution(adminDb, {
           ownerId: owner("owner-b"),
           dependencyVersionId: depVer("dep-720"),
@@ -853,7 +885,6 @@ export function registerPostgresSecurityGate<TPayload = unknown, TProjection = u
           expect(preCommitRows).toHaveLength(1);
           expect(preCommitRows[0]?.public_projection).toEqual({ label: "snapshot-test" });
 
-          // Fresh read statement after revoke returns zero rows
           expect(await reader.getPublicProjection(viewerDb, tok("tok-720"))).toBeNull();
         } finally {
           await snapRevoke.unsafe("COMMIT").catch(() => undefined);

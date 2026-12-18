@@ -1,17 +1,21 @@
 import { describe, expect, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
+import { ResultAsync } from "neverthrow";
 import { z } from "zod";
 
 import { createExequaturReader } from "../src/reader/index.js";
 import { createExequaturSchema } from "../src/schema/index.js";
-import type {
-  LinkId,
-  OwnerId,
-  PublicationId,
-  ResourceId,
-  TokenHash,
-  VersionId,
+import {
+  OwnerIdSchema,
+  ResourceIdSchema,
+  VersionIdSchema,
+  type LinkId,
+  type OwnerId,
+  type PublicationId,
+  type ResourceId,
+  type TokenHash,
+  type VersionId,
 } from "../src/types.js";
 import { createExequaturWriter, type PgDbOrTx } from "../src/writer/index.js";
 
@@ -98,26 +102,37 @@ describe("edge cases: mixed-case DDL, schema-free reader, fail-fast projectionSc
       projectionSchema,
     });
 
-    let transactionOpened = false;
+    let transactionCalls = 0;
     const spyDb = {
       transaction() {
-        transactionOpened = true;
+        transactionCalls += 1;
         throw new Error("DB transaction must not be opened on invalid payload");
       },
     } as unknown as PgDbOrTx;
 
+    let mapCallbackRan = false;
+
     // Does not throw synchronously — keeps ResultAsync chaining safe without opening a DB tx
     const invalidResult = writer.saveVersion(spyDb, {
-      ownerId: "owner-a" as OwnerId,
-      resourceId: "res-1" as ResourceId,
-      expectedHeadVersionId: "v1" as VersionId,
-      newVersionId: "v2" as VersionId,
+      ownerId: OwnerIdSchema.parse("owner-a"),
+      resourceId: ResourceIdSchema.parse("res-1"),
+      expectedHeadVersionId: VersionIdSchema.parse("v1"),
+      newVersionId: VersionIdSchema.parse("v2"),
       // Invalid payload: empty title fails z.string().min(1)
       payload: { title: "" },
       dependencyVersionIds: [],
     });
-    await expect(Promise.resolve(invalidResult)).rejects.toThrow();
-    expect(transactionOpened).toBe(false);
+
+    expect(invalidResult).toBeInstanceOf(ResultAsync);
+
+    const chained = invalidResult.map((value) => {
+      mapCallbackRan = true;
+      return value;
+    });
+
+    await expect(Promise.resolve(chained)).rejects.toThrow(z.ZodError);
+    expect(mapCallbackRan).toBe(false);
+    expect(transactionCalls).toBe(0);
 
     // Confirm .transform() reshapes the persisted projection on valid payload
     const client = new PGlite();

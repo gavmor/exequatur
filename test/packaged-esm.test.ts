@@ -75,6 +75,30 @@ describe("packaged dist/ Node ESM import-order independence", () => {
       assert.deepEqual(Object.keys(doc31.paths ?? {}).sort(), expectedPaths);
       assert.deepEqual(Object.keys(doc30.paths ?? {}).sort(), expectedPaths);
 
+      // Verify cloned path param schemas preserve minLength: 1 and param metadata in OpenAPI 3.1 & 3.0
+      for (const doc of [doc31, doc30]) {
+        const putParams = doc.paths["/api/models/{resourceId}/public-links/{linkId}"].put.parameters;
+        assert.deepEqual(
+          putParams.map((p) => ({ name: p.name, in: p.in, required: p.required, minLength: p.schema.minLength })),
+          [
+            { name: "resourceId", in: "path", required: true, minLength: 1 },
+            { name: "linkId", in: "path", required: true, minLength: 1 },
+          ],
+        );
+        const patchParams =
+          doc.paths["/api/libraries/versions/{dependencyVersionId}/redistribution"].patch.parameters;
+        assert.deepEqual(
+          patchParams.map((p) => ({ name: p.name, in: p.in, required: p.required, minLength: p.schema.minLength })),
+          [{ name: "dependencyVersionId", in: "path", required: true, minLength: 1 }],
+        );
+        // Verify nested branded schemas in components & optional fields also render cleanly
+        assert.equal(doc.components?.schemas?.ExequaturSaveVersionResponse?.properties?.versionId?.minLength, 1);
+        assert.equal(
+          doc.components?.schemas?.ExequaturEntitlementDeniedError?.properties?.dependencyVersionIds?.items?.minLength,
+          1,
+        );
+      }
+
       // Verify runtime boundaries without touching DB
       const badTok = await app.request("/api/public/short");
       assert.equal(badTok.status, 404);
@@ -144,7 +168,20 @@ describe("packaged dist/ Node ESM import-order independence", () => {
         openapi: "3.1.0",
         info: { title: "Schema-First ESM Check", version: "1.0.0" },
       });
+      const doc30 = app.getOpenAPIDocument({
+        openapi: "3.0.0",
+        info: { title: "Schema-First ESM Check", version: "1.0.0" },
+      });
       assert.equal(Object.keys(doc.paths ?? {}).length, 5);
+      assert.equal(Object.keys(doc30.paths ?? {}).length, 5);
+      assert.equal(
+        doc.paths["/api/models/{resourceId}/versions"].post.parameters[0].schema.minLength,
+        1,
+      );
+      assert.equal(
+        doc.paths["/api/libraries/versions/{dependencyVersionId}/redistribution"].patch.parameters[0].schema.minLength,
+        1,
+      );
       console.log("SCHEMA_FIRST_ESM_OK");
     `;
 

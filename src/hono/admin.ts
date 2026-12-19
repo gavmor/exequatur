@@ -5,9 +5,11 @@ import type { Context, Env, MiddlewareHandler, ToSchema, TypedResponse } from "h
 
 import type { ExequaturSchema } from "../schema/index.js";
 import {
+  DependencyVersionIdSchema,
   LinkIdSchema,
   OwnerIdSchema,
   PublicationIdSchema,
+  ResourceIdSchema,
   VersionIdSchema,
   type DependencyVersionId,
   type ExequaturError,
@@ -290,33 +292,21 @@ export function mapExequaturError(c: Context, error: ExequaturError): Response {
   }
 }
 
-// Construct OpenAPI-annotated path parameter schemas via `@hono/zod-openapi`'s `z`
-// rather than calling `.openapi()` on pre-constructed `src/types.ts` instances:
-// in Zod 4, `$constructor` copies prototype methods onto instances at creation time,
-// so schemas created before `extendZodWithOpenApi(z)` runs do not gain `.openapi()`.
-const ResourceIdParamSchema = z
-  .string()
-  .min(1)
-  .brand<"ResourceId">()
-  .openapi({
-    param: { name: "resourceId", in: "path" },
-  });
+// Clone the canonical branded ID schemas from `src/types.ts` after `@hono/zod-openapi`
+// has run `extendZodWithOpenApi(z)`: in Zod 4, `$constructor` copies `ZodType.prototype`
+// methods onto instances at creation time, so pre-constructed schemas lack `.openapi()`
+// while `.clone()` constructs a fresh instance with `.openapi()` and identical rules/brands.
+const ResourceIdParamSchema = ResourceIdSchema.clone().openapi({
+  param: { name: "resourceId", in: "path" },
+});
 
-const LinkIdParamSchema = z
-  .string()
-  .min(1)
-  .brand<"LinkId">()
-  .openapi({
-    param: { name: "linkId", in: "path" },
-  });
+const LinkIdParamSchema = LinkIdSchema.clone().openapi({
+  param: { name: "linkId", in: "path" },
+});
 
-const DependencyVersionIdParamSchema = z
-  .string()
-  .min(1)
-  .brand<"DependencyVersionId">()
-  .openapi({
-    param: { name: "dependencyVersionId", in: "path" },
-  });
+const DependencyVersionIdParamSchema = DependencyVersionIdSchema.clone().openapi({
+  param: { name: "dependencyVersionId", in: "path" },
+});
 
 const ResourceParamSchema = z.object({
   resourceId: ResourceIdParamSchema,

@@ -1,7 +1,12 @@
 {
   "name": "@gavmor/exequatur",
-  "version": "0.1.0",
-  "private": true,
+  "version": "0.2.0",
+  "private": false,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gavmor/exequatur.git"
+  },
   "files": [
     "dist"
   ],
@@ -25,10 +30,14 @@
       "import": "./dist/audit/index.js"
     }
   },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
   "scripts": {
     "build": "rm -rf dist && bun build ./src/schema/index.ts ./src/writer/index.ts ./src/reader/index.ts ./src/audit/index.ts --outdir=dist --root=src --format=esm --packages=external --splitting --sourcemap=linked && bunx tsc -p tsconfig.build.json",
+    "prepublishOnly": "bun run build",
     "typecheck": "bun check",
-    "test:unit": "bun test test/contract.test.ts test/edge-cases.test.ts test/reader.test.ts",
+    "test:unit": "bun test test/contract.test.ts test/edge-cases.test.ts test/reader.test.ts test/release.test.ts",
     "test:pg": "bun test test/security.test.ts",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",

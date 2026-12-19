@@ -1,0 +1,110 @@
+name: CI & Release
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify & Test
+    runs-on: ubuntu-latest
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release):')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck, lint, format check, and build
+        run: bun run verify
+
+      - name: Run unit & PGlite contract suites
+        run: bun run test:unit
+
+      - name: Run Postgres 16 security gate & audit suite
+        run: bun run test:pg
+
+  release:
+    name: Version Bump & Release
+    needs: verify
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      !startsWith(github.event.head_commit.message, 'chore(release):')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-main
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Node for GitHub Packages publish
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://npm.pkg.github.com
+          scope: "@gavmor"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Plan & bump version from Conventional Commits
+        id: plan
+        run: bun run scripts/release.ts
+
+      - name: Format bumped package.json
+        if: steps.plan.outputs.should_release == 'true' && steps.plan.outputs.needs_version_commit == 'true'
+        run: bun run fmt
+
+      - name: Publish package to GitHub Packages
+        if: steps.plan.outputs.should_release == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm publish
+
+      - name: Commit version bump, tag, and push
+        if: steps.plan.outputs.should_release == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ "${{ steps.plan.outputs.needs_version_commit }}" = "true" ]; then
+            git add package.json
+            LEFTHOOK=0 git commit -m "chore(release): ${{ steps.plan.outputs.tag }} [skip ci]"
+            git push origin HEAD:main
+          fi
+
+          git tag -a "${{ steps.plan.outputs.tag }}" -m "Release ${{ steps.plan.outputs.tag }}"
+          git push origin "${{ steps.plan.outputs.tag }}"
+
+      - name: Create GitHub Release
+        if: steps.plan.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "${{ steps.plan.outputs.tag }}" --title "${{ steps.plan.outputs.tag }}" --generate-notes

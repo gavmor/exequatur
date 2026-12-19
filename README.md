@@ -4,6 +4,20 @@ Thin, domain-agnostic PostgreSQL + Drizzle library for capability-bound public p
 
 `@gavmor/exequatur` owns **deterministic lock ordering, composite foreign keys, the fail-closed `SECURITY DEFINER` read function, and read-only boundary auditing**, while the host application owns authentication, HTTP routing, token minting, and payload sanitization.
 
+## Installation
+
+Published to GitHub Packages (`@gavmor/exequatur`). Add the scope registry to `.npmrc`:
+
+```ini
+@gavmor:registry=https://npm.pkg.github.com
+```
+
+Then install with your package manager:
+
+```bash
+bun add @gavmor/exequatur drizzle-orm neverthrow zod
+```
+
 ## Subpath Exports
 
 There is intentionally no root `"."` barrel export so public-read workers can import `./reader` without pulling in the writer, `pg-format`, or privileged schema tables:

@@ -26,6 +26,7 @@ There is intentionally no root `"."` barrel export so public-read workers can im
 - `@gavmor/exequatur/writer` — Transactional mutations (`saveVersion`, `createPublicLink`, `updatePublicLinkToNewest`, `updatePublicLinkToVersion`, `revokePublicLink`, `setDependencyRedistribution`) returning `neverthrow` `ResultAsync` values and enforcing the global lock DAG (`resources` → `public_links` → `dependency_versions ORDER BY id FOR SHARE`).
 - `@gavmor/exequatur/reader` — Capability-bound `createExequaturReader()` calling `get_public_projection($1)` on a dedicated, least-privilege `public_viewer` connection.
 - `@gavmor/exequatur/audit` — Framework-agnostic, 100% read-only `auditSecurityBoundary()` and `assertSecurityBoundary()` for host migration CI tests and pre-cutover staging verification (checks role flags/memberships, function metadata & ACLs, definer payload isolation, RLS posture, composite FKs, and optional live `viewerDb` probing).
+- `@gavmor/exequatur/hono` — Optional Hono route factories (`createPublicRoutes` and `createAdminRoutes`), bearer token minting/hashing (`mintBearerToken`, `hashBearerToken`), uniform `Cache-Control: no-store` 404 responses, and `mapExequaturError()`. Keeps `hono` and `@hono/zod-validator` as optional peer dependencies.
 
 ## Usage
 
@@ -79,6 +80,35 @@ export const reader = createExequaturReader({
 
 const tokenHash = TokenHashSchema.parse(sha256Hex);
 const projection = await reader.getPublicProjection(viewerDb, tokenHash);
+```
+
+### Hono Route Factories (Optional `./hono` Subpath)
+
+```ts
+import { createAdminRoutes, createPublicRoutes } from "@gavmor/exequatur/hono";
+import { Hono } from "hono";
+
+const app = new Hono<{ Bindings: Env }>();
+
+app.route(
+  "/",
+  createPublicRoutes({
+    projectionSchema: PublicProjectionSchema,
+    withViewerDb: (c, run) => withHyperdriveDb(c, c.env.PUBLIC_HYPERDRIVE, run),
+  }),
+);
+
+app.route(
+  "/api",
+  createAdminRoutes({
+    schema: exequaturSchema,
+    payloadSchema: ResourcePayloadSchema,
+    projectionSchema: PublicProjectionSchema,
+    withAppDb: (c, run) => withHyperdriveDb(c, c.env.APP_HYPERDRIVE, run),
+    getOwnerId: (c) => resolveSessionUser(c)?.id,
+    verifyDependencies: verifyHostDependencies,
+  }),
+);
 ```
 
 ### Read-Only Boundary Audit (Host Migration CI & Staging Cutover)

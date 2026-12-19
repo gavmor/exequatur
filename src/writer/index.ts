@@ -83,7 +83,7 @@ export function createExequaturWriter<TPayload, TProjection>(
       ownerId: OwnerId;
       resourceId: ResourceId;
       linkId: LinkId;
-      expectedPublicationId: PublicationId;
+      expectedPublicationId?: PublicationId;
       targetVersionId: VersionId;
       newPublicationId: PublicationId;
     },
@@ -98,7 +98,10 @@ export function createExequaturWriter<TPayload, TProjection>(
       throw new DomainAbortError({ type: "conflict", reason: "link_revoked" });
     }
 
-    if (link.currentPublicationId !== input.expectedPublicationId) {
+    if (
+      input.expectedPublicationId !== undefined &&
+      link.currentPublicationId !== input.expectedPublicationId
+    ) {
       throw new DomainAbortError({
         type: "conflict",
         reason: "stale_publication",
@@ -289,6 +292,40 @@ export function createExequaturWriter<TPayload, TProjection>(
           expectedPublicationId: input.expectedPublicationId,
           targetVersionId: resource.headVersionId as VersionId,
           newPublicationId: input.newPublicationId,
+        });
+      });
+    },
+
+    updatePublicLinkToHead(
+      db: PgDbOrTx,
+      input: {
+        ownerId: OwnerId;
+        resourceId: ResourceId;
+        linkId: LinkId;
+        publicationId: PublicationId;
+        expectedHeadVersionId: VersionId;
+      },
+    ): ResultAsync<{ publicationId: PublicationId; versionId: VersionId }, ExequaturError> {
+      return runTransaction(db, async (tx) => {
+        // 1. Lock resource & enforce newest-at-commit CAS
+        const resource = await lockActiveResource(tx, schema, {
+          resourceId: input.resourceId,
+          ownerId: input.ownerId,
+        });
+
+        if (resource.headVersionId !== input.expectedHeadVersionId) {
+          throw new DomainAbortError({
+            type: "conflict",
+            reason: "stale_head",
+          });
+        }
+
+        return commitLinkUpdate(tx, {
+          ownerId: input.ownerId,
+          resourceId: input.resourceId,
+          linkId: input.linkId,
+          targetVersionId: resource.headVersionId as VersionId,
+          newPublicationId: input.publicationId,
         });
       });
     },

@@ -86,7 +86,7 @@ jobs:
         if: steps.plan.outputs.should_release == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npm publish
+        run: npm publish --provenance=false
 
       - name: Commit version bump, tag, and push
         if: steps.plan.outputs.should_release == 'true'

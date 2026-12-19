@@ -330,7 +330,10 @@ const RedistributionBodySchema = z.object({
 });
 
 const HostRejectionErrorSchema = z.record(z.string(), z.unknown());
-const JSON_MEDIA_TYPE_RE = /^application\/(?:[a-z0-9.+-]+\+)?json(?:\s*;.*)?$/i;
+// Exact subset of @hono/zod-openapi's `jsonRequestRegex` tested on the raw Content-Type header,
+// guaranteeing any header accepted here also passes zod-openapi's internal `mediaTypeGate`
+// without throwing HTTPException(415) into host `onError` handlers.
+const JSON_MEDIA_TYPE_RE = /^application\/([a-z-.]+\+)?json(;\s*[a-zA-Z0-9-]+=(?:[^;]+))*$/i;
 
 /**
  * Normalizes missing/non-JSON Content-Type (415) and malformed JSON (400)
@@ -340,7 +343,7 @@ const JSON_MEDIA_TYPE_RE = /^application\/(?:[a-z0-9.+-]+\+)?json(?:\s*;.*)?$/i;
  */
 const requireJsonBody: MiddlewareHandler = async (c, next) => {
   const contentType = c.req.header("content-type");
-  if (!contentType || !JSON_MEDIA_TYPE_RE.test(contentType.trim())) {
+  if (!contentType || !JSON_MEDIA_TYPE_RE.test(contentType)) {
     return c.json({ error: "unsupported_media_type" as const }, 415, {
       "cache-control": "no-store",
     });
@@ -374,7 +377,7 @@ export function createAdminRoutes<
 ): OpenAPIHono<TEnv, AdminRoutesSchema<TPayloadInput, TResourceSegment, TDependencySegment>>;
 export function createAdminRoutes<TEnv extends Env, TPayload, TProjection>(
   opts: AdminRoutesOptions<TEnv, TPayload, TProjection, unknown, string, string>,
-): OpenAPIHono<TEnv, AdminRoutesSchema<unknown, string, string>>;
+): OpenAPIHono<TEnv, AdminRoutesSchema<TPayload, string, string>>;
 export function createAdminRoutes<
   TEnv extends Env = Env,
   TPayload = unknown,

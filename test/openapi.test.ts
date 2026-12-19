@@ -280,13 +280,20 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
     // Prove partial explicit type args widen subapp schema keys to string (TypeScript lacks partial generic inference)
     type PartialPublicKeys =
       typeof partialPublicSub extends OpenAPIHono<HostEnv, infer S> ? keyof S : never;
-    type PartialAdminKeys =
-      typeof partialAdminSub extends OpenAPIHono<HostEnv, infer S> ? keyof S : never;
+    type PartialAdminSchema =
+      typeof partialAdminSub extends OpenAPIHono<HostEnv, infer S> ? S : never;
+    type PartialAdminKeys = keyof PartialAdminSchema;
     assertType<Equal<PartialPublicKeys, string>>();
     assertType<Equal<"/:token", PartialPublicKeys> extends false ? true : false>();
     assertType<
       Equal<"/models/:resourceId/versions", PartialAdminKeys> extends false ? true : false
     >();
+
+    // Explicit 3-generic fallback still preserves TPayload (not unknown) for POST .../versions json.payload
+    type PartialSavePayload =
+      PartialAdminSchema[`/${string}/:resourceId/versions`]["$post"]["input"]["json"]["payload"];
+    assertType<Equal<PartialSavePayload, Payload>>();
+    assertType<Equal<PartialSavePayload, unknown> extends false ? true : false>();
 
     // By contrast, omitting redundant type args (or passing the path/segment literals explicitly) preserves exact hc paths
     const explicitFullApp = new OpenAPIHono<HostEnv>()
@@ -563,10 +570,15 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
     }
     expect(appDbCalls).toBe(0);
 
-    // Authenticated request with unsupported or missing Content-Type returns normalized JSON 415 (NOT 503 via host onError) BEFORE touching appDb
+    // Authenticated request with unsupported, missing, or malformed JSON Content-Type returns normalized JSON 415
+    // (never leaking HTTPException(415) into host onError as 503) BEFORE touching appDb
     const authBadCtHeaders: Record<string, string>[] = [
       { "content-type": "text/plain", "x-test-user": "owner-a" },
       { "content-type": "application/xml", "x-test-user": "owner-a" },
+      { "content-type": "application/json;", "x-test-user": "owner-a" },
+      { "content-type": "application/json ; charset=utf-8", "x-test-user": "owner-a" },
+      { "content-type": "application/json; charset=utf-8;", "x-test-user": "owner-a" },
+      { "content-type": "application/vnd.foo2+json", "x-test-user": "owner-a" },
       { "x-test-user": "owner-a" },
     ];
     for (const headers of authBadCtHeaders) {
@@ -583,6 +595,18 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
       expect(res.headers.get("cache-control")).toBe("no-store");
       expect(await res.json()).toEqual({ error: "unsupported_media_type" });
     }
+
+    // Standard application/json; charset=utf-8 is accepted by both requireJsonBody and zod-openapi mediaTypeGate
+    const jsonWithCharset = await app.request("/api/models/res-1/versions", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "x-test-user": "owner-a",
+      },
+      body: JSON.stringify({ expectedHeadVersionId: "" }),
+    });
+    expect(jsonWithCharset.status).toBe(400);
+    expect(await jsonWithCharset.json()).toEqual({ error: "invalid_request" });
 
     // Authenticated request with malformed JSON returns normalized JSON 400 { error: "invalid_request" } BEFORE appDb
     const malformedJson = await app.request("/api/models/res-1/versions", {

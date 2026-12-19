@@ -6,7 +6,7 @@ Thin, domain-agnostic PostgreSQL + Drizzle library for capability-bound public p
 
 ## Subpath Exports
 
-There is intentionally no root `"."` barrel export so public-read workers can import `./reader` without pulling in the writer, Zod, `pg-format`, or privileged schema tables:
+There is intentionally no root `"."` barrel export so public-read workers can import `./reader` without pulling in the writer, `pg-format`, or privileged schema tables:
 
 - `@gavmor/exequatur/schema` — Drizzle schemas/tables (`entitlement`, `publication`) and idempotent PG16+ `generateSecurityDdl()` / `generateFunctionReplacementDdl()` (deferrable composite FKs, least-privilege roles, column-scoped grants, and `get_public_projection(text)` with `SET search_path = ''` and `SET row_security = off`).
 - `@gavmor/exequatur/writer` — Transactional mutations (`saveVersion`, `createPublicLink`, `updatePublicLinkToNewest`, `updatePublicLinkToVersion`, `revokePublicLink`, `setDependencyRedistribution`) returning `neverthrow` `ResultAsync` values and enforcing the global lock DAG (`resources` → `public_links` → `dependency_versions ORDER BY id FOR SHARE`).
@@ -55,13 +55,15 @@ export const writer = createExequaturWriter({
 ### Public Reader (Least-Privilege `public_viewer` Connection)
 
 ```ts
-import { createExequaturReader } from "@gavmor/exequatur/reader";
+import { createExequaturReader, TokenHashSchema } from "@gavmor/exequatur/reader";
 
 // No `./schema` import needed in public-read Workers
-export const reader = createExequaturReader<PublicProjection>({
+export const reader = createExequaturReader({
   publicationSchema: "publication",
+  projectionSchema: PublicProjectionSchema,
 });
 
+const tokenHash = TokenHashSchema.parse(sha256Hex);
 const projection = await reader.getPublicProjection(viewerDb, tokenHash);
 ```
 

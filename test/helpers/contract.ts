@@ -111,7 +111,10 @@ export function registerContractSuite(opts: ContractSuiteOptions): void {
     projectionSchema: GateProjectionSchema,
     allowVersionRollback,
   });
-  const reader = createExequaturReader<GateProjection>(schema);
+  const reader = createExequaturReader<GateProjection>({
+    schema,
+    projectionSchema: GateProjectionSchema,
+  });
   const fetchPublic = opts.fetchPublicResponse ?? defaultPublicHandler(reader);
 
   const {

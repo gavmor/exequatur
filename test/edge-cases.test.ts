@@ -65,9 +65,10 @@ describe("edge cases: mixed-case DDL, schema-free reader, fail-fast projectionSc
       });
       expect(created.isOk()).toBe(true);
 
-      // 2. Reader accepts `{ publicationSchema }` directly without importing `./schema`
-      const reader = createExequaturReader<{ title: string }>({
+      // 2. Reader accepts `{ publicationSchema, projectionSchema }` directly without importing `./schema`
+      const reader = createExequaturReader({
         publicationSchema: "My-Pub",
+        projectionSchema: z.object({ title: z.string() }),
       });
       expect(await reader.getPublicProjection(db, "tok-1" as TokenHash)).toEqual({
         title: "Hello",
@@ -91,7 +92,9 @@ describe("edge cases: mixed-case DDL, schema-free reader, fail-fast projectionSc
       await client.exec(`BEGIN;\n${schema.generateSecurityDdl()}\nCOMMIT;`);
 
       const db = drizzle(client);
-      const reader = createExequaturReader<{ title: string }>();
+      const reader = createExequaturReader({
+        projectionSchema: z.object({ title: z.string() }),
+      });
       expect(await reader.getPublicProjection(db, "unknown-tok" as TokenHash)).toBeNull();
     } finally {
       await client.close();
@@ -180,7 +183,9 @@ describe("edge cases: mixed-case DDL, schema-free reader, fail-fast projectionSc
         expectedHeadVersionId: "v2" as VersionId,
       });
 
-      const reader = createExequaturReader<{ upperTitle: string }>();
+      const reader = createExequaturReader({
+        projectionSchema: z.object({ upperTitle: z.string() }),
+      });
       expect(await reader.getPublicProjection(db, "tok-transform" as TokenHash)).toEqual({
         upperTitle: "HELLO WORLD",
       });

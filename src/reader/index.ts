@@ -1,48 +1,60 @@
-import { sql } from "drizzle-orm";
-import type { PgDatabase } from "drizzle-orm/pg-core";
+import { sql, type SQL } from "drizzle-orm";
+import { z } from "zod";
 
 import type { ExequaturSchema } from "../schema/index.js";
-import type { TokenHash } from "../types.js";
+import { TokenHashSchema, type TokenHash } from "../types.js";
 
-export type { TokenHash };
+export { TokenHashSchema, type TokenHash } from "../types.js";
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type PgViewerExecutor = Pick<PgDatabase<any, any, any>, "execute">;
-
-export type ExequaturReaderInput<TProjection> =
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  Pick<ExequaturSchema<any, TProjection>, "config"> | { readonly publicationSchema?: string };
-
-function extractRows<TRow>(result: unknown): TRow[] {
-  if (Array.isArray(result)) {
-    return result as TRow[];
-  }
-  if (
-    result !== null &&
-    typeof result === "object" &&
-    "rows" in result &&
-    Array.isArray((result as { rows: unknown }).rows)
-  ) {
-    return (result as { rows: TRow[] }).rows;
-  }
-  return [];
+export interface PgViewerExecutor {
+  execute(query: SQL): PromiseLike<unknown>;
 }
 
-export function createExequaturReader<TProjection>(input: ExequaturReaderInput<TProjection> = {}) {
+export type ExequaturReaderConfig<TProjection> = {
+  /** Allowlist Zod schema validating the JSONB returned by `get_public_projection()`. */
+  projectionSchema: z.ZodType<TProjection>;
+} & (
+  | {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      schema: Pick<ExequaturSchema<any, TProjection>, "config">;
+      publicationSchema?: never;
+    }
+  | {
+      schema?: never;
+      publicationSchema?: string;
+    }
+);
+
+// Normalizes postgres.js (Array subclass) and node-postgres / PGlite ({ rows })
+const RowEnvelopeSchema = z.union([
+  z.array(z.unknown()),
+  z.object({ rows: z.array(z.unknown()) }).transform((r) => r.rows),
+]);
+
+export function createExequaturReader<TProjection>(config: ExequaturReaderConfig<TProjection>) {
   const publicationSchema =
-    "config" in input ? input.config.publicationSchema : (input.publicationSchema ?? "publication");
-  const pubSchema = sql.identifier(publicationSchema);
+    config.schema?.config.publicationSchema ?? config.publicationSchema ?? "publication";
+  const pubIdent = sql.identifier(publicationSchema);
+  const rowSchema = z.object({
+    public_projection: config.projectionSchema,
+  });
 
   return {
     async getPublicProjection(
       viewerDb: PgViewerExecutor,
       tokenHash: TokenHash,
     ): Promise<TProjection | null> {
+      const validTokenHash = TokenHashSchema.parse(tokenHash);
       const raw: unknown = await viewerDb.execute(
-        sql`SELECT public_projection FROM ${pubSchema}.get_public_projection(${tokenHash})`,
+        sql`SELECT public_projection FROM ${pubIdent}.get_public_projection(${validTokenHash})`,
       );
-      const [row] = extractRows<{ public_projection: TProjection }>(raw);
-      return row ? row.public_projection : null;
+
+      const rows = RowEnvelopeSchema.parse(raw);
+      if (rows.length === 0) {
+        return null;
+      }
+
+      return rowSchema.parse(rows[0]).public_projection;
     },
   };
 }

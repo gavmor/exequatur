@@ -95,11 +95,15 @@ export function registerPostgresSecurityGate(opts: PostgresSecurityGateOptions):
   const { schema } = opts;
   const { entitlementSchema: ent, publicationSchema: pub, definerRole, viewerRole } = schema.config;
 
+  const projectionSchema = opts.projectionSchema ?? GateProjectionSchema;
   const writer = createExequaturWriter<GatePayload, GateProjection>({
     schema,
-    projectionSchema: opts.projectionSchema ?? GateProjectionSchema,
+    projectionSchema,
   });
-  const reader = createExequaturReader<GateProjection>(schema);
+  const reader = createExequaturReader<GateProjection>({
+    schema,
+    projectionSchema,
+  });
 
   describe(opts.suiteName ?? "@gavmor/exequatur Postgres security gate (Cases 7.15–7.20)", () => {
     let adminSql: postgres.Sql;

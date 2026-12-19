@@ -104,6 +104,8 @@ const app = new OpenAPIHono<{ Bindings: Env }>()
       projectionSchema: PublicProjectionSchema,
       withAppDb: (c, run) => withHyperdriveDb(c, c.env.APP_HYPERDRIVE, run),
       getOwnerId: (c) => resolveSessionUser(c)?.id,
+      // Optional OpenAPI security requirement attached to admin routes only (public GET always emits `security: []`).
+      openApiSecurity: [{ sessionCookie: [] }],
       // Required fail-closed resolver running inside saveVersion's tx after lockActiveResource.
       // Atomic against TOCTOU drift only when the catalog lives in the same Postgres and uses `tx`.
       // Hosts without dependencies explicitly pass `() => []`.

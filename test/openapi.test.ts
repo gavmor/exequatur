@@ -4,9 +4,14 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { drizzle } from "drizzle-orm/pglite";
 import type { InferRequestType, InferResponseType } from "hono";
 import { hc } from "hono/client";
+import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
-import { createAdminRoutes, createPublicRoutes } from "../src/hono/index.js";
+import {
+  createAdminRoutes,
+  createPublicRoutes,
+  type DependencyResolutionResult,
+} from "../src/hono/index.js";
 import { createExequaturSchema, DependencyVersionIdSchema } from "../src/schema/index.js";
 
 const PayloadSchema = z.object({
@@ -36,6 +41,7 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
     const publicRoutes = createPublicRoutes({
       schema,
       projectionSchema: ProjectionSchema,
+      path: "/:token",
       withViewerDb: (_c, run) => {
         viewerDbCalls += 1;
         return run(db);
@@ -47,6 +53,8 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
       payloadSchema: PayloadSchema,
       projectionSchema: ProjectionSchema,
       resourceSegment: "models",
+      dependencySegment: "libraries",
+      openApiSecurity: [{ sessionCookie: [] }],
       withAppDb: (_c, run) => {
         appDbCalls += 1;
         return run(db);
@@ -62,8 +70,11 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
           if (!known.has(ref)) {
             return {
               ok: false,
-              status: 422,
-              body: { error: "unknown_dependency_ref", ref },
+              status: ref === "missing-dep" ? 404 : 422,
+              body:
+                ref === "missing-dep"
+                  ? { error: "not_found" }
+                  : { error: "unknown_dependency_ref", ref },
             };
           }
         }
@@ -71,16 +82,29 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
       },
     });
 
-    const parent = new OpenAPIHono().route("/", publicRoutes).route("/api", adminRoutes);
-    parent.doc("/openapi.json", {
+    const parent = new OpenAPIHono();
+    // Mirror Jug's strict onError handler: non-400 HTTPExceptions map to 503.
+    parent.onError((error, c) =>
+      error instanceof HTTPException && error.status === 400
+        ? c.json({ error: "invalid_request" }, 400, { "cache-control": "no-store" })
+        : c.json({ error: "unavailable" }, 503, { "cache-control": "no-store" }),
+    );
+    parent.openAPIRegistry.registerComponent("securitySchemes", "sessionCookie", {
+      type: "apiKey",
+      in: "cookie",
+      name: "jug_session",
+    });
+
+    const mounted = parent.route("/api/public", publicRoutes).route("/api", adminRoutes);
+    mounted.doc("/openapi-30.json", {
       openapi: "3.0.0",
       info: { title: "Host API", version: "1.0.0" },
     });
-    parent.doc31("/openapi-31.json", {
+    mounted.doc31("/openapi.json", {
       openapi: "3.1.0",
       info: { title: "Host API", version: "1.0.0" },
     });
-    return parent;
+    return mounted;
   }
 
   beforeEach(async () => {
@@ -119,10 +143,10 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
     await pg.close();
   });
 
-  test("mounted parent OpenAPIHono emits exact /openapi.json (3.0 & 3.1) paths and single-source schemas", async () => {
+  test("mounted parent OpenAPIHono emits exact /openapi.json (3.1 & 3.0) paths, raw-string token schema, and single-source schemas", async () => {
     const app = buildMountedApp();
 
-    for (const docPath of ["/openapi.json", "/openapi-31.json"]) {
+    for (const docPath of ["/openapi.json", "/openapi-30.json"]) {
       const res = await app.request(docPath);
       expect(res.status).toBe(200);
       const spec = (await res.json()) as {
@@ -131,12 +155,31 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
       };
 
       expect(Object.keys(spec.paths).toSorted()).toEqual([
-        "/api/dependencies/versions/{dependencyVersionId}/redistribution",
+        "/api/libraries/versions/{dependencyVersionId}/redistribution",
         "/api/models/{resourceId}/public-links",
         "/api/models/{resourceId}/public-links/{linkId}",
         "/api/models/{resourceId}/versions",
-        "/p/{token}",
+        "/api/public/{token}",
       ]);
+
+      // GET /api/public/{token} documents raw bearer string regex (no Zod transform in JSON Schema)
+      const getPublic = spec.paths["/api/public/{token}"]?.get as {
+        parameters: Array<{
+          name: string;
+          in: string;
+          required?: boolean;
+          schema: { type?: string; pattern?: string; description?: string };
+        }>;
+      };
+      expect(getPublic.parameters).toHaveLength(1);
+      expect(getPublic.parameters[0]?.name).toBe("token");
+      expect(getPublic.parameters[0]?.in).toBe("path");
+      expect(getPublic.parameters[0]?.required).toBe(true);
+      expect(getPublic.parameters[0]?.schema).toEqual({
+        type: "string",
+        pattern: "^[A-Za-z0-9_-]{32,128}$",
+        description: "Opaque bearer capability token.",
+      });
 
       // POST /versions omits dependencyVersionIds (fail-closed single source of truth)
       const saveOp = spec.paths["/api/models/{resourceId}/versions"]?.post as {
@@ -154,8 +197,8 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
       ]);
       expect("dependencyVersionIds" in saveProps).toBe(false);
 
-      // PATCH /redistribution documents disclosureAccepted and 422
-      const redistOp = spec.paths["/api/dependencies/versions/{dependencyVersionId}/redistribution"]
+      // PATCH /redistribution documents disclosureAccepted, 415, and 422
+      const redistOp = spec.paths["/api/libraries/versions/{dependencyVersionId}/redistribution"]
         ?.patch as {
         requestBody: {
           content: {
@@ -167,28 +210,138 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
       expect(
         "disclosureAccepted" in redistOp.requestBody.content["application/json"].schema.properties,
       ).toBe(true);
+      expect("415" in redistOp.responses).toBe(true);
       expect("422" in redistOp.responses).toBe(true);
+
+      // Verify host-configured openApiSecurity applies to all 5 admin ops while public GET stays security: []
+      const specWithComponents = spec as {
+        components?: { securitySchemes?: Record<string, unknown> };
+        paths: Record<
+          string,
+          Record<string, { security?: unknown; responses?: Record<string, unknown> }>
+        >;
+      };
+      expect(specWithComponents.components?.securitySchemes?.sessionCookie).toBeDefined();
+      expect(specWithComponents.paths["/api/public/{token}"]?.get?.security).toEqual([]);
+      for (const [p, m] of [
+        ["/api/models/{resourceId}/versions", "post"],
+        ["/api/models/{resourceId}/public-links", "post"],
+        ["/api/models/{resourceId}/public-links/{linkId}", "put"],
+        ["/api/models/{resourceId}/public-links/{linkId}", "delete"],
+        ["/api/libraries/versions/{dependencyVersionId}/redistribution", "patch"],
+      ] as const) {
+        expect(specWithComponents.paths[p]?.[m]?.security).toEqual([{ sessionCookie: [] }]);
+      }
+      // All 4 JSON-body admin routes document 415 unsupported_media_type
+      for (const [p, m] of [
+        ["/api/models/{resourceId}/versions", "post"],
+        ["/api/models/{resourceId}/public-links", "post"],
+        ["/api/models/{resourceId}/public-links/{linkId}", "put"],
+        ["/api/libraries/versions/{dependencyVersionId}/redistribution", "patch"],
+      ] as const) {
+        expect("415" in (specWithComponents.paths[p]?.[m]?.responses ?? {})).toBe(true);
+      }
     }
 
-    // Custom Hono colon-style path option still normalizes to OpenAPI {token} syntax
-    const customParent = new OpenAPIHono().route(
-      "/",
-      createPublicRoutes({
-        schema,
-        projectionSchema: ProjectionSchema,
-        path: "/share/:token",
-        withViewerDb: (_c, run) => run(db),
-      }),
-    );
-    const customDoc = customParent.getOpenAPIDocument({
-      openapi: "3.0.0",
-      info: { title: "Custom", version: "1.0.0" },
+    // Backwards-compatible v0.4.0-style explicit 2/3 type arguments still compile and emit exact runtime spec,
+    // while explicitly demonstrating TypeScript's partial type-argument widening vs full literal hc inference.
+    type HostEnv = { Bindings: Record<string, unknown> };
+    const partialPublicSub = createPublicRoutes<HostEnv, Projection>({
+      schema,
+      projectionSchema: ProjectionSchema,
+      path: "/:token",
+      withViewerDb: (_c, run) => run(db),
     });
-    expect(Object.keys(customDoc.paths ?? {})).toEqual(["/share/{token}"]);
+    const partialAdminSub = createAdminRoutes<HostEnv, Payload, Projection>({
+      schema,
+      payloadSchema: PayloadSchema,
+      projectionSchema: ProjectionSchema,
+      resourceSegment: "models",
+      dependencySegment: "libraries",
+      withAppDb: (_c, run) => run(db),
+      getOwnerId: (c) => c.req.header("x-test-user"),
+      resolveDependencies: () => [],
+    });
+    const explicitPartialApp = new OpenAPIHono<HostEnv>()
+      .route("/api/public", partialPublicSub)
+      .route("/api", partialAdminSub);
+    const explicitDoc = explicitPartialApp.getOpenAPI31Document({
+      openapi: "3.1.0",
+      info: { title: "Explicit", version: "1.0.0" },
+    });
+    expect(Object.keys(explicitDoc.paths ?? {}).toSorted()).toEqual([
+      "/api/libraries/versions/{dependencyVersionId}/redistribution",
+      "/api/models/{resourceId}/public-links",
+      "/api/models/{resourceId}/public-links/{linkId}",
+      "/api/models/{resourceId}/versions",
+      "/api/public/{token}",
+    ]);
+
+    // Prove partial explicit type args widen subapp schema keys to string (TypeScript lacks partial generic inference)
+    type PartialPublicKeys =
+      typeof partialPublicSub extends OpenAPIHono<HostEnv, infer S> ? keyof S : never;
+    type PartialAdminKeys =
+      typeof partialAdminSub extends OpenAPIHono<HostEnv, infer S> ? keyof S : never;
+    assertType<Equal<PartialPublicKeys, string>>();
+    assertType<Equal<"/:token", PartialPublicKeys> extends false ? true : false>();
+    assertType<
+      Equal<"/models/:resourceId/versions", PartialAdminKeys> extends false ? true : false
+    >();
+
+    // By contrast, omitting redundant type args (or passing the path/segment literals explicitly) preserves exact hc paths
+    const explicitFullApp = new OpenAPIHono<HostEnv>()
+      .route(
+        "/api/public",
+        createPublicRoutes<HostEnv, Projection, "/:token">({
+          schema,
+          projectionSchema: ProjectionSchema,
+          path: "/:token",
+          withViewerDb: (_c, run) => run(db),
+        }),
+      )
+      .route(
+        "/api",
+        createAdminRoutes<
+          HostEnv,
+          Payload,
+          Projection,
+          z.input<typeof PayloadSchema>,
+          "models",
+          "libraries"
+        >({
+          schema,
+          payloadSchema: PayloadSchema,
+          projectionSchema: ProjectionSchema,
+          resourceSegment: "models",
+          dependencySegment: "libraries",
+          withAppDb: (_c, run) => run(db),
+          getOwnerId: (c) => c.req.header("x-test-user"),
+          resolveDependencies: () => [],
+        }),
+      );
+    const explicitFullClient = hc<typeof explicitFullApp>("http://localhost");
+    type ExplicitFullPublic200 = InferResponseType<
+      (typeof explicitFullClient.api.public)[":token"]["$get"],
+      200
+    >;
+    type ExplicitFullRedist200 = InferResponseType<
+      (typeof explicitFullClient.api.libraries.versions)[":dependencyVersionId"]["redistribution"]["$patch"],
+      200
+    >;
+    assertType<Equal<ExplicitFullPublic200, { title: string }>>();
+    assertType<Equal<ExplicitFullRedist200["enabled"], boolean>>();
   });
 
-  test("redacts token examples and private provenance from generated OpenAPI docs", async () => {
+  test("redacts token examples, never reflects raw tokens, and excludes private provenance from OpenAPI docs", async () => {
     const app = buildMountedApp();
+
+    // Hit malformed public token before fetching docs; raw token must never appear in /openapi.json
+    const malformedToken = "short";
+    const malformedRes = await app.request(`/api/public/${malformedToken}`);
+    expect(malformedRes.status).toBe(404);
+    expect(malformedRes.headers.get("cache-control")).toBe("no-store");
+    expect(await malformedRes.json()).toEqual({ error: "not_found" });
+    expect(viewerDbCalls).toBe(0);
 
     type OpenApiSchemaObj = {
       $ref?: string;
@@ -197,8 +350,11 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
       examples?: unknown;
     };
 
-    for (const docPath of ["/openapi.json", "/openapi-31.json"]) {
-      const spec = (await (await app.request(docPath)).json()) as {
+    for (const docPath of ["/openapi.json", "/openapi-30.json"]) {
+      const rawText = await (await app.request(docPath)).text();
+      expect(rawText).not.toContain(malformedToken);
+
+      const spec = JSON.parse(rawText) as {
         paths: Record<string, Record<string, unknown>>;
         components?: { schemas?: Record<string, OpenApiSchemaObj> };
       };
@@ -212,8 +368,8 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
         return s;
       };
 
-      // 1. GET /p/{token} parameter has no example/examples and 200 schema has no private fields
-      const getPublic = spec.paths["/p/{token}"]?.get as {
+      // 1. GET /api/public/{token} parameter has no example/examples and 200 schema has no private fields
+      const getPublic = spec.paths["/api/public/{token}"]?.get as {
         parameters: Array<{
           name: string;
           example?: unknown;
@@ -265,21 +421,20 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
       expect(createLink.responses["201"]?.headers?.["Cache-Control"]).toBeDefined();
 
       // 3. No example/examples key exists anywhere in the generated spec
-      const serialized = JSON.stringify(spec);
-      expect(serialized).not.toContain('"example":');
-      expect(serialized).not.toContain('"examples":');
+      expect(rawText).not.toContain('"example":');
+      expect(rawText).not.toContain('"examples":');
     }
   });
 
-  test("preserves typed hc inference and response typings across mounted parent.route()", async () => {
+  test("preserves typed hc inference and response typings across dynamically configured literal paths", async () => {
     const app = buildMountedApp();
     const client = hc<typeof app>("http://localhost", {
       fetch: (input: string | URL | Request, init?: RequestInit) => app.request(input, init),
     });
 
-    // Compile-time hc request & response type assertions
-    type PublicGet200 = InferResponseType<(typeof client.p)[":token"]["$get"], 200>;
-    type PublicGet404 = InferResponseType<(typeof client.p)[":token"]["$get"], 404>;
+    // Compile-time hc request & response type assertions on custom mounted /api/public/:token, models, libraries
+    type PublicGet200 = InferResponseType<(typeof client.api.public)[":token"]["$get"], 200>;
+    type PublicGet404 = InferResponseType<(typeof client.api.public)[":token"]["$get"], 404>;
     type SaveVersion201 = InferResponseType<
       (typeof client.api.models)[":resourceId"]["versions"]["$post"],
       201
@@ -300,7 +455,7 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
       200
     >;
     type Redist200 = InferResponseType<
-      (typeof client.api.dependencies.versions)[":dependencyVersionId"]["redistribution"]["$patch"],
+      (typeof client.api.libraries.versions)[":dependencyVersionId"]["redistribution"]["$patch"],
       200
     >;
 
@@ -315,7 +470,7 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
     assertType<Equal<RevokeLink200["revokedAt"], string>>();
     assertType<Equal<Redist200["enabled"], boolean>>();
 
-    // Runtime round-trip through typed hc client
+    // Runtime round-trip through typed hc client (also proves handler hashes raw bearer token)
     const saveRes = await client.api.models[":resourceId"].versions.$post(
       {
         param: { resourceId: "res-1" },
@@ -349,11 +504,15 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
       throw new Error("Expected 201 link payload");
     }
 
-    const pubRes = await client.p[":token"].$get({ param: { token: created.token } });
+    const pubRes = await client.api.public[":token"].$get({ param: { token: created.token } });
     expect(pubRes.status).toBe(200);
     expect(await pubRes.json()).toEqual({ title: "Typed V2" });
 
-    const disableRes = await client.api.dependencies.versions[
+    // Confirm raw bearer token from live mint/read never leaks into /openapi.json
+    const liveSpecText = await (await app.request("/openapi.json")).text();
+    expect(liveSpecText).not.toContain(created.token);
+
+    const disableRes = await client.api.libraries.versions[
       ":dependencyVersionId"
     ].redistribution.$patch(
       {
@@ -364,7 +523,7 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
     );
     expect(disableRes.status).toBe(200);
 
-    const blockedRes = await client.p[":token"].$get({ param: { token: created.token } });
+    const blockedRes = await client.api.public[":token"].$get({ param: { token: created.token } });
     expect(blockedRes.status).toBe(404);
     expect(blockedRes.headers.get("cache-control")).toBe("no-store");
     expect(await blockedRes.json()).toEqual({ error: "not_found" });
@@ -383,53 +542,61 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
     }
   });
 
-  test("preserves auth-before-DB and enforces strict Content-Type (415) on authenticated JSON endpoints", async () => {
+  test("preserves auth-before-DB under unsupported content types and enforces 415 on authenticated non-JSON endpoints", async () => {
     const app = buildMountedApp();
 
-    // Unauthenticated requests return 401 BEFORE touching appDb, even with unsupported Content-Type or bad JSON
-    const unauthJson = await app.request("/api/models/res-1/versions", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        expectedHeadVersionId: "v1",
-        payload: { title: "X", provenance: { secret: "s" } },
-      }),
-    });
-    expect(unauthJson.status).toBe(401);
-    expect(await unauthJson.json()).toEqual({ error: "unauthorized" });
-
-    const unauthText = await app.request("/api/models/res-1/versions", {
-      method: "POST",
-      headers: { "content-type": "text/plain" },
-      body: "not json",
-    });
-    expect(unauthText.status).toBe(401);
-    expect(await unauthText.json()).toEqual({ error: "unauthorized" });
+    // Unauthenticated requests return 401 no-store BEFORE touching appDb, even with unsupported or missing Content-Type
+    for (const headers of [
+      { "content-type": "application/json" },
+      { "content-type": "text/plain" },
+      { "content-type": "application/xml" },
+      {} as Record<string, string>,
+    ]) {
+      const res = await app.request("/api/models/res-1/versions", {
+        method: "POST",
+        headers,
+        body: "not valid json",
+      });
+      expect(res.status).toBe(401);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(await res.json()).toEqual({ error: "unauthorized" });
+    }
     expect(appDbCalls).toBe(0);
 
-    // Authenticated request with unsupported Content-Type returns 415 BEFORE touching appDb
-    const unsupportedCt = await app.request("/api/models/res-1/versions", {
+    // Authenticated request with unsupported or missing Content-Type returns normalized JSON 415 (NOT 503 via host onError) BEFORE touching appDb
+    const authBadCtHeaders: Record<string, string>[] = [
+      { "content-type": "text/plain", "x-test-user": "owner-a" },
+      { "content-type": "application/xml", "x-test-user": "owner-a" },
+      { "x-test-user": "owner-a" },
+    ];
+    for (const headers of authBadCtHeaders) {
+      const res = await app.request("/api/models/res-1/versions", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          expectedHeadVersionId: "v1",
+          payload: { title: "X", provenance: { secret: "s" } },
+        }),
+      });
+      expect(res.status).toBe(415);
+      expect(res.headers.get("content-type")).toBe("application/json");
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(await res.json()).toEqual({ error: "unsupported_media_type" });
+    }
+
+    // Authenticated request with malformed JSON returns normalized JSON 400 { error: "invalid_request" } BEFORE appDb
+    const malformedJson = await app.request("/api/models/res-1/versions", {
       method: "POST",
       headers: {
-        "content-type": "text/plain",
+        "content-type": "application/json",
         "x-test-user": "owner-a",
       },
-      body: JSON.stringify({
-        expectedHeadVersionId: "v1",
-        payload: { title: "X", provenance: { secret: "s" } },
-      }),
+      body: "{not valid json",
     });
-    expect(unsupportedCt.status).toBe(415);
-
-    const missingCt = await app.request("/api/models/res-1/versions", {
-      method: "POST",
-      headers: { "x-test-user": "owner-a" },
-      body: JSON.stringify({
-        expectedHeadVersionId: "v1",
-        payload: { title: "X", provenance: { secret: "s" } },
-      }),
-    });
-    expect(missingCt.status).toBe(415);
+    expect(malformedJson.status).toBe(400);
+    expect(malformedJson.headers.get("content-type")).toBe("application/json");
+    expect(malformedJson.headers.get("cache-control")).toBe("no-store");
+    expect(await malformedJson.json()).toEqual({ error: "invalid_request" });
 
     // Authenticated request with invalid JSON schema returns 400 { error: "invalid_request" } BEFORE appDb
     const badSchema = await app.request("/api/models/res-1/versions", {
@@ -444,8 +611,32 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
     expect(await badSchema.json()).toEqual({ error: "invalid_request" });
     expect(appDbCalls).toBe(0);
 
+    // Narrowed resolveDependencies rejection statuses (e.g. 404 from Jug catalog, 422) match OpenAPI & hc types
+    const depNotFound = await app.request("/api/models/res-1/versions", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-test-user": "owner-a",
+      },
+      body: JSON.stringify({
+        expectedHeadVersionId: "v1",
+        payload: { title: "Missing Dep", refs: ["missing-dep"], provenance: { secret: "s" } },
+      }),
+    });
+    expect(depNotFound.status).toBe(404);
+    expect(await depNotFound.json()).toEqual({ error: "not_found" });
+
+    // Compile-time check: resolveDependencies cannot return undocumented status codes like 500
+    // @ts-expect-error status is narrowed to 400 | 403 | 404 | 409 | 422
+    const badRejection: DependencyResolutionResult = {
+      ok: false,
+      status: 500,
+      body: { error: "internal" },
+    };
+    void badRejection;
+
     // Malformed public token returns exact uniform no-store 404 BEFORE viewerDb
-    const malformed = await app.request("/p/bad");
+    const malformed = await app.request("/api/public/bad");
     expect(malformed.status).toBe(404);
     expect(malformed.headers.get("cache-control")).toBe("no-store");
     expect(malformed.headers.get("content-type")).toBe("application/json");

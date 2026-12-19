@@ -87,6 +87,16 @@ export function createPublicRoutes<
   const TPath extends string = "/p/{token}",
 >(
   opts: PublicRoutesOptions<TEnv, TProjection, TPath>,
+): OpenAPIHono<TEnv, PublicRoutesSchema<TProjection, TPath>>;
+export function createPublicRoutes<TEnv extends Env, TProjection>(
+  opts: PublicRoutesOptions<TEnv, TProjection, string>,
+): OpenAPIHono<TEnv, PublicRoutesSchema<TProjection, string>>;
+export function createPublicRoutes<
+  TEnv extends Env = Env,
+  TProjection = unknown,
+  const TPath extends string = "/p/{token}",
+>(
+  opts: PublicRoutesOptions<TEnv, TProjection, TPath>,
 ): OpenAPIHono<TEnv, PublicRoutesSchema<TProjection, TPath>> {
   const reader = createExequaturReader<TProjection>(
     opts.schema
@@ -103,6 +113,8 @@ export function createPublicRoutes<
     method: "get",
     path: openApiPath,
     middleware: [noStore],
+    // Explicitly mark public capability reads as unauthenticated (overrides any document-level security).
+    security: [],
     request: {
       params: PublicTokenParamSchema,
     },

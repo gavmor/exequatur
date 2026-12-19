@@ -2,7 +2,6 @@ import { randomBytes } from "node:crypto";
 
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import type { Context, Env, MiddlewareHandler, ToSchema, TypedResponse } from "hono";
-import type { ContentfulStatusCode } from "hono/utils/http-status";
 
 import type { ExequaturSchema } from "../schema/index.js";
 import {
@@ -34,6 +33,7 @@ import {
   SaveVersionResponseSchema,
   SetRedistributionResponseSchema,
   UnauthorizedErrorSchema,
+  UnsupportedMediaTypeErrorSchema,
   UpdatePublicLinkResponseSchema,
   type ConflictErrorBody,
   type CreatePublicLinkResponseBody,
@@ -45,6 +45,7 @@ import {
   type SaveVersionResponseBody,
   type SetRedistributionResponseBody,
   type UnauthorizedErrorBody,
+  type UnsupportedMediaTypeErrorBody,
   type UpdatePublicLinkResponseBody,
 } from "./schemas.js";
 
@@ -52,20 +53,22 @@ export function mintBearerToken(): string {
   return randomBytes(32).toString("base64url");
 }
 
+export type DependencyRejectionStatusCode = 400 | 403 | 404 | 409 | 422;
+
 export type DependencyResolutionResult =
   | readonly DependencyVersionId[]
   | { ok: true; dependencyVersionIds: readonly DependencyVersionId[] }
   | {
       ok: false;
-      status: ContentfulStatusCode;
+      status: DependencyRejectionStatusCode;
       body: Record<string, unknown>;
     };
 
 class DependencyResolutionAbortError extends Error {
-  readonly status: ContentfulStatusCode;
+  readonly status: DependencyRejectionStatusCode;
   readonly body: Record<string, unknown>;
 
-  constructor(status: ContentfulStatusCode, body: Record<string, unknown>) {
+  constructor(status: DependencyRejectionStatusCode, body: Record<string, unknown>) {
     super("dependency_resolution_rejected");
     this.name = "DependencyResolutionAbortError";
     this.status = status;
@@ -108,11 +111,13 @@ export type AdminRoutesSchema<
     };
   },
   | TypedResponse<SaveVersionResponseBody, 201, "json">
-  | TypedResponse<InvalidRequestErrorBody, 400, "json">
+  | TypedResponse<InvalidRequestErrorBody | Record<string, unknown>, 400, "json">
   | TypedResponse<UnauthorizedErrorBody, 401, "json">
-  | TypedResponse<NotFoundErrorBody, 404, "json">
-  | TypedResponse<ConflictErrorBody, 409, "json">
-  | TypedResponse<Record<string, unknown>, 403 | 422, "json">
+  | TypedResponse<Record<string, unknown>, 403, "json">
+  | TypedResponse<NotFoundErrorBody | Record<string, unknown>, 404, "json">
+  | TypedResponse<ConflictErrorBody | Record<string, unknown>, 409, "json">
+  | TypedResponse<UnsupportedMediaTypeErrorBody, 415, "json">
+  | TypedResponse<Record<string, unknown>, 422, "json">
 > &
   ToSchema<
     "post",
@@ -139,6 +144,7 @@ export type AdminRoutesSchema<
     | TypedResponse<EntitlementDeniedErrorBody, 403, "json">
     | TypedResponse<NotFoundErrorBody, 404, "json">
     | TypedResponse<ConflictErrorBody, 409, "json">
+    | TypedResponse<UnsupportedMediaTypeErrorBody, 415, "json">
     | TypedResponse<DisclosureRequiredErrorBody, 422, "json">
   > &
   ToSchema<
@@ -168,6 +174,7 @@ export type AdminRoutesSchema<
     | TypedResponse<EntitlementDeniedErrorBody, 403, "json">
     | TypedResponse<NotFoundErrorBody, 404, "json">
     | TypedResponse<ConflictErrorBody, 409, "json">
+    | TypedResponse<UnsupportedMediaTypeErrorBody, 415, "json">
     | TypedResponse<DisclosureRequiredErrorBody, 422, "json">
   > &
   ToSchema<
@@ -205,6 +212,7 @@ export type AdminRoutesSchema<
     | TypedResponse<InvalidRequestErrorBody, 400, "json">
     | TypedResponse<UnauthorizedErrorBody, 401, "json">
     | TypedResponse<NotFoundErrorBody, 404, "json">
+    | TypedResponse<UnsupportedMediaTypeErrorBody, 415, "json">
     | TypedResponse<DisclosureRequiredErrorBody, 422, "json">
   >;
 
@@ -249,6 +257,15 @@ export interface AdminRoutesOptions<
   resourceSegment?: TResourceSegment;
   /** Route segment for dependency endpoints. Defaults to `'dependencies'`. */
   dependencySegment?: TDependencySegment;
+  /**
+   * Optional OpenAPI Security Requirement Objects (e.g. `[{ sessionCookie: [] }]`
+   * or `[{ bearerAuth: [] }]`) attached to all five authenticated admin routes.
+   * Register the matching `securitySchemes` on the parent `OpenAPIHono` registry
+   * (`app.openAPIRegistry.registerComponent("securitySchemes", ...)`).
+   * Public capability routes (`createPublicRoutes`) always declare `security: []`
+   * and never inherit admin authentication schemes.
+   */
+  openApiSecurity?: Array<Record<string, string[]>>;
 }
 
 function normalizeSegment(segment: string, fallback: string): string {
@@ -313,7 +330,51 @@ const RedistributionBodySchema = z.object({
 });
 
 const HostRejectionErrorSchema = z.record(z.string(), z.unknown());
+const JSON_MEDIA_TYPE_RE = /^application\/(?:[a-z0-9.+-]+\+)?json(?:\s*;.*)?$/i;
 
+/**
+ * Normalizes missing/non-JSON Content-Type (415) and malformed JSON (400)
+ * directly into JSON responses after `requireAuth`, preventing raw
+ * `HTTPException(415)` / plain-text `HTTPException(400)` from leaking into
+ * host `onError` handlers (which often map unknown `HTTPException`s to 503).
+ */
+const requireJsonBody: MiddlewareHandler = async (c, next) => {
+  const contentType = c.req.header("content-type");
+  if (!contentType || !JSON_MEDIA_TYPE_RE.test(contentType.trim())) {
+    return c.json({ error: "unsupported_media_type" as const }, 415, {
+      "cache-control": "no-store",
+    });
+  }
+  try {
+    await c.req.raw.clone().json();
+  } catch {
+    return c.json({ error: "invalid_request" as const }, 400, {
+      "cache-control": "no-store",
+    });
+  }
+  await next();
+};
+
+export function createAdminRoutes<
+  TEnv extends Env = Env,
+  TPayload = unknown,
+  TProjection = unknown,
+  TPayloadInput = TPayload,
+  const TResourceSegment extends string = "resources",
+  const TDependencySegment extends string = "dependencies",
+>(
+  opts: AdminRoutesOptions<
+    TEnv,
+    TPayload,
+    TProjection,
+    TPayloadInput,
+    TResourceSegment,
+    TDependencySegment
+  >,
+): OpenAPIHono<TEnv, AdminRoutesSchema<TPayloadInput, TResourceSegment, TDependencySegment>>;
+export function createAdminRoutes<TEnv extends Env, TPayload, TProjection>(
+  opts: AdminRoutesOptions<TEnv, TPayload, TProjection, unknown, string, string>,
+): OpenAPIHono<TEnv, AdminRoutesSchema<unknown, string, string>>;
 export function createAdminRoutes<
   TEnv extends Env = Env,
   TPayload = unknown,
@@ -359,11 +420,13 @@ export function createAdminRoutes<
     const raw = await opts.getOwnerId(c);
     const parsed = OwnerIdSchema.safeParse(raw);
     if (!parsed.success) {
-      return c.json({ error: "unauthorized" as const }, 401);
+      return c.json({ error: "unauthorized" as const }, 401, { "cache-control": "no-store" });
     }
     authenticatedOwners.set(c.req.raw, parsed.data);
     await next();
   };
+
+  const securityMeta = opts.openApiSecurity ? { security: opts.openApiSecurity } : {};
 
   function getAuthenticatedOwner(c: Context): OwnerId {
     const ownerId = authenticatedOwners.get(c.req.raw);
@@ -376,7 +439,8 @@ export function createAdminRoutes<
   const saveVersionRoute = createRoute({
     method: "post",
     path: `/${resourceSegment}/{resourceId}/versions`,
-    middleware: [requireAuth],
+    middleware: [requireAuth, requireJsonBody],
+    ...securityMeta,
     request: {
       params: ResourceParamSchema,
       body: {
@@ -394,8 +458,12 @@ export function createAdminRoutes<
         content: { "application/json": { schema: SaveVersionResponseSchema } },
       },
       400: {
-        description: "Invalid request parameters or payload.",
-        content: { "application/json": { schema: InvalidRequestErrorSchema } },
+        description: "Invalid request parameters, malformed JSON, or host rejection.",
+        content: {
+          "application/json": {
+            schema: z.union([InvalidRequestErrorSchema, HostRejectionErrorSchema]),
+          },
+        },
       },
       401: {
         description: "Authentication required.",
@@ -406,12 +474,24 @@ export function createAdminRoutes<
         content: { "application/json": { schema: HostRejectionErrorSchema } },
       },
       404: {
-        description: "Resource not found for authenticated owner.",
-        content: { "application/json": { schema: NotFoundErrorSchema } },
+        description: "Resource not found for authenticated owner or host dependency rejected.",
+        content: {
+          "application/json": {
+            schema: z.union([NotFoundErrorSchema, HostRejectionErrorSchema]),
+          },
+        },
       },
       409: {
-        description: "Head CAS conflict.",
-        content: { "application/json": { schema: ConflictErrorSchema } },
+        description: "Head CAS conflict or host rejection.",
+        content: {
+          "application/json": {
+            schema: z.union([ConflictErrorSchema, HostRejectionErrorSchema]),
+          },
+        },
+      },
+      415: {
+        description: "Request body requires Content-Type: application/json.",
+        content: { "application/json": { schema: UnsupportedMediaTypeErrorSchema } },
       },
       422: {
         description: "Host dependency resolution rejected the version references.",
@@ -423,7 +503,8 @@ export function createAdminRoutes<
   const createPublicLinkRoute = createRoute({
     method: "post",
     path: `/${resourceSegment}/{resourceId}/public-links`,
-    middleware: [requireAuth],
+    middleware: [requireAuth, requireJsonBody],
+    ...securityMeta,
     request: {
       params: ResourceParamSchema,
       body: {
@@ -442,7 +523,7 @@ export function createAdminRoutes<
         content: { "application/json": { schema: CreatePublicLinkResponseSchema } },
       },
       400: {
-        description: "Invalid request.",
+        description: "Invalid request or malformed JSON.",
         content: { "application/json": { schema: InvalidRequestErrorSchema } },
       },
       401: {
@@ -461,6 +542,10 @@ export function createAdminRoutes<
         description: "Head CAS conflict.",
         content: { "application/json": { schema: ConflictErrorSchema } },
       },
+      415: {
+        description: "Request body requires Content-Type: application/json.",
+        content: { "application/json": { schema: UnsupportedMediaTypeErrorSchema } },
+      },
       422: {
         description: "Explicit disclosure acknowledgement is required.",
         content: { "application/json": { schema: DisclosureRequiredErrorSchema } },
@@ -471,7 +556,8 @@ export function createAdminRoutes<
   const updatePublicLinkRoute = createRoute({
     method: "put",
     path: `/${resourceSegment}/{resourceId}/public-links/{linkId}`,
-    middleware: [requireAuth],
+    middleware: [requireAuth, requireJsonBody],
+    ...securityMeta,
     request: {
       params: ResourceLinkParamSchema,
       body: {
@@ -489,7 +575,7 @@ export function createAdminRoutes<
         content: { "application/json": { schema: UpdatePublicLinkResponseSchema } },
       },
       400: {
-        description: "Invalid request.",
+        description: "Invalid request or malformed JSON.",
         content: { "application/json": { schema: InvalidRequestErrorSchema } },
       },
       401: {
@@ -508,6 +594,10 @@ export function createAdminRoutes<
         description: "Head CAS, publication CAS, or revoked-link conflict.",
         content: { "application/json": { schema: ConflictErrorSchema } },
       },
+      415: {
+        description: "Request body requires Content-Type: application/json.",
+        content: { "application/json": { schema: UnsupportedMediaTypeErrorSchema } },
+      },
       422: {
         description: "Explicit disclosure acknowledgement is required.",
         content: { "application/json": { schema: DisclosureRequiredErrorSchema } },
@@ -519,6 +609,7 @@ export function createAdminRoutes<
     method: "delete",
     path: `/${resourceSegment}/{resourceId}/public-links/{linkId}`,
     middleware: [requireAuth],
+    ...securityMeta,
     request: {
       params: ResourceLinkParamSchema,
     },
@@ -545,7 +636,8 @@ export function createAdminRoutes<
   const setRedistributionRoute = createRoute({
     method: "patch",
     path: `/${dependencySegment}/versions/{dependencyVersionId}/redistribution`,
-    middleware: [requireAuth],
+    middleware: [requireAuth, requireJsonBody],
+    ...securityMeta,
     request: {
       params: DependencyVersionParamSchema,
       body: {
@@ -563,7 +655,7 @@ export function createAdminRoutes<
         content: { "application/json": { schema: SetRedistributionResponseSchema } },
       },
       400: {
-        description: "Invalid request.",
+        description: "Invalid request or malformed JSON.",
         content: { "application/json": { schema: InvalidRequestErrorSchema } },
       },
       401: {
@@ -573,6 +665,10 @@ export function createAdminRoutes<
       404: {
         description: "Dependency version not found for authenticated owner.",
         content: { "application/json": { schema: NotFoundErrorSchema } },
+      },
+      415: {
+        description: "Request body requires Content-Type: application/json.",
+        content: { "application/json": { schema: UnsupportedMediaTypeErrorSchema } },
       },
       422: {
         description:

@@ -25,6 +25,12 @@ export const InvalidRequestErrorSchema = z
   })
   .openapi("ExequaturInvalidRequestError");
 
+export const UnsupportedMediaTypeErrorSchema = z
+  .object({
+    error: z.literal("unsupported_media_type"),
+  })
+  .openapi("ExequaturUnsupportedMediaTypeError");
+
 export const UnauthorizedErrorSchema = z
   .object({
     error: z.literal("unauthorized"),
@@ -94,6 +100,7 @@ export const SetRedistributionResponseSchema = z
 
 export type NotFoundErrorBody = z.infer<typeof NotFoundErrorSchema>;
 export type InvalidRequestErrorBody = z.infer<typeof InvalidRequestErrorSchema>;
+export type UnsupportedMediaTypeErrorBody = z.infer<typeof UnsupportedMediaTypeErrorSchema>;
 export type UnauthorizedErrorBody = z.infer<typeof UnauthorizedErrorSchema>;
 export type ConflictErrorBody = z.infer<typeof ConflictErrorSchema>;
 export type EntitlementDeniedErrorBody = z.infer<typeof EntitlementDeniedErrorSchema>;

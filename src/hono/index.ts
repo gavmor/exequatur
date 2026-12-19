@@ -4,6 +4,7 @@ export {
   mintBearerToken,
   type AdminRoutesOptions,
   type AdminRoutesSchema,
+  type DependencyRejectionStatusCode,
   type DependencyResolutionResult,
 } from "./admin.js";
 export {
@@ -25,6 +26,7 @@ export {
   SaveVersionResponseSchema,
   SetRedistributionResponseSchema,
   UnauthorizedErrorSchema,
+  UnsupportedMediaTypeErrorSchema,
   UpdatePublicLinkResponseSchema,
   type ConflictErrorBody,
   type CreatePublicLinkResponseBody,
@@ -36,5 +38,6 @@ export {
   type SaveVersionResponseBody,
   type SetRedistributionResponseBody,
   type UnauthorizedErrorBody,
+  type UnsupportedMediaTypeErrorBody,
   type UpdatePublicLinkResponseBody,
 } from "./schemas.js";

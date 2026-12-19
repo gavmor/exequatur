@@ -119,6 +119,8 @@ app.doc("/openapi.json", {
 });
 ```
 
+> **Recursive host schemas (`z.json()` / `z.lazy(...)`):** `@asteasolutions/zod-to-openapi` can overflow the call stack when generating OpenAPI schemas for unannotated recursive types like `z.record(z.string(), z.json()).optional()`. Annotate those fields with native Zod metadata (e.g. `z.record(z.string(), z.json()).optional().meta({ type: "object", additionalProperties: true })`) to keep full runtime `z.json()` validation while emitting clean OpenAPI 3.1/3.0 without a custom generator.
+
 ### Read-Only Boundary Audit (Host Migration CI & Staging Cutover)
 
 ```ts

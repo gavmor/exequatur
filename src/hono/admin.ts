@@ -225,7 +225,22 @@ export interface AdminRoutesOptions<
   TDependencySegment extends string = "dependencies",
 > {
   schema: ExequaturSchema<TPayload, TProjection>;
+  /**
+   * Host Zod schema validating incoming version payloads.
+   *
+   * Note on recursive Zod schemas (e.g. `z.json()` or `z.lazy(...)`):
+   * `@asteasolutions/zod-to-openapi` recurses unboundedly on unannotated
+   * `z.record(z.string(), z.json()).optional()` during OpenAPI generation.
+   * Annotate such fields with native Zod metadata such as
+   * `.meta({ type: "object", additionalProperties: true })` to preserve runtime
+   * validation while emitting valid OpenAPI 3.1/3.0 without a custom generator.
+   */
   payloadSchema: z.ZodType<TPayload, TPayloadInput>;
+  /**
+   * Host allowlist Zod schema producing the public projection.
+   * Same native `.meta(...)` guidance applies if recursive schemas like
+   * `z.json()` appear inside the projection.
+   */
   projectionSchema: z.ZodType<TProjection>;
   /** Per-request privileged app DB runner (distinct from public viewer and migrator). */
   withAppDb: <T>(c: Context<TEnv>, run: (appDb: PgDbOrTx) => PromiseLike<T>) => PromiseLike<T>;

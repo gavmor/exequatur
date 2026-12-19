@@ -667,4 +667,79 @@ describe("@gavmor/exequatur/hono — OpenAPIHono mounted spec, redaction, hc inf
     expect(await malformed.text()).toBe('{"error":"not_found"}');
     expect(viewerDbCalls).toBe(0);
   });
+
+  test("supports host recursive z.json() fields when annotated with native Zod .meta() without a custom generator", async () => {
+    const RecursivePayloadSchema = z.object({
+      title: z.string().min(1),
+      provenance: z
+        .record(z.string(), z.json())
+        .optional()
+        .meta({ type: "object", additionalProperties: true }),
+    });
+    type RecursivePayload = z.infer<typeof RecursivePayloadSchema>;
+
+    const recSchema = createExequaturSchema<RecursivePayload, Projection>();
+    const recApp = new OpenAPIHono().route(
+      "/api",
+      createAdminRoutes({
+        schema: recSchema,
+        payloadSchema: RecursivePayloadSchema,
+        projectionSchema: ProjectionSchema,
+        resourceSegment: "models",
+        dependencySegment: "libraries",
+        withAppDb: (_c, run) => run(db),
+        getOwnerId: (c) => c.req.header("x-test-user"),
+        resolveDependencies: () => [],
+      }),
+    );
+
+    // OpenAPI 3.1 & 3.0 both emit clean object/additionalProperties without stack overflow
+    for (const doc of [
+      recApp.getOpenAPI31Document({ openapi: "3.1.0", info: { title: "Rec", version: "1.0.0" } }),
+      recApp.getOpenAPIDocument({ openapi: "3.0.0", info: { title: "Rec", version: "1.0.0" } }),
+    ]) {
+      const reqBody = doc.paths?.["/api/models/{resourceId}/versions"]?.post?.requestBody as {
+        content: {
+          "application/json": {
+            schema: {
+              properties: {
+                payload: {
+                  properties: { provenance: Record<string, unknown> };
+                };
+              };
+            };
+          };
+        };
+      };
+      expect(
+        reqBody.content["application/json"].schema.properties.payload.properties.provenance,
+      ).toEqual({
+        type: "object",
+        additionalProperties: true,
+      });
+    }
+
+    // Runtime z.json() record validation stays active (accepts nested JSON, rejects non-object record)
+    const validRes = await recApp.request("/api/models/res-1/versions", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-test-user": "owner-a" },
+      body: JSON.stringify({
+        expectedHeadVersionId: "v1",
+        newVersionId: "v2-rec",
+        payload: { title: "Recursive", provenance: { nested: [1, true, { ok: "yes" }] } },
+      }),
+    });
+    expect(validRes.status).toBe(201);
+
+    const invalidRes = await recApp.request("/api/models/res-1/versions", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-test-user": "owner-a" },
+      body: JSON.stringify({
+        expectedHeadVersionId: "v2-rec",
+        payload: { title: "Bad Provenance", provenance: "not-a-record" },
+      }),
+    });
+    expect(invalidRes.status).toBe(400);
+    expect(await invalidRes.json()).toEqual({ error: "invalid_request" });
+  });
 });

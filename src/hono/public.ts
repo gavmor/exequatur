@@ -56,6 +56,12 @@ export type PublicRoutesOptions<
   TProjection = unknown,
   TPath extends string = "/p/{token}",
 > = {
+  /**
+   * Host allowlist Zod schema validating the public projection.
+   * If the schema contains recursive Zod types such as `z.json()`, annotate the
+   * field with native Zod metadata (e.g. `.meta({ type: "object", additionalProperties: true })`)
+   * so `@asteasolutions/zod-to-openapi` can emit OpenAPI 3.1/3.0 without recursing.
+   */
   projectionSchema: z.ZodType<TProjection>;
   /** Per-request viewer DB runner (e.g., Hyperdrive `public_viewer` client or PGlite). */
   withViewerDb: <T>(

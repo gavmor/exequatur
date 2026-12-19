@@ -41,7 +41,7 @@
     "build": "rm -rf dist && bun build ./src/schema/index.ts ./src/writer/index.ts ./src/reader/index.ts ./src/audit/index.ts ./src/hono/index.ts --outdir=dist --root=src --format=esm --packages=external --splitting --sourcemap=linked && bunx tsc -p tsconfig.build.json",
     "prepublishOnly": "bun run build",
     "typecheck": "bun check",
-    "test:unit": "bun test test/contract.test.ts test/edge-cases.test.ts test/reader.test.ts test/release.test.ts test/hono.test.ts test/openapi.test.ts test/workerd.test.ts",
+    "test:unit": "bun test test/contract.test.ts test/edge-cases.test.ts test/reader.test.ts test/release.test.ts test/hono.test.ts test/openapi.test.ts test/workerd.test.ts test/packaged-esm.test.ts",
     "test:pg": "bun test test/security.test.ts",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",

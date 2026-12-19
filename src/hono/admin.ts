@@ -5,11 +5,9 @@ import type { Context, Env, MiddlewareHandler, ToSchema, TypedResponse } from "h
 
 import type { ExequaturSchema } from "../schema/index.js";
 import {
-  DependencyVersionIdSchema,
   LinkIdSchema,
   OwnerIdSchema,
   PublicationIdSchema,
-  ResourceIdSchema,
   VersionIdSchema,
   type DependencyVersionId,
   type ExequaturError,
@@ -292,25 +290,45 @@ export function mapExequaturError(c: Context, error: ExequaturError): Response {
   }
 }
 
-const ResourceParamSchema = z.object({
-  resourceId: ResourceIdSchema.openapi({
+// Construct OpenAPI-annotated path parameter schemas via `@hono/zod-openapi`'s `z`
+// rather than calling `.openapi()` on pre-constructed `src/types.ts` instances:
+// in Zod 4, `$constructor` copies prototype methods onto instances at creation time,
+// so schemas created before `extendZodWithOpenApi(z)` runs do not gain `.openapi()`.
+const ResourceIdParamSchema = z
+  .string()
+  .min(1)
+  .brand<"ResourceId">()
+  .openapi({
     param: { name: "resourceId", in: "path" },
-  }),
+  });
+
+const LinkIdParamSchema = z
+  .string()
+  .min(1)
+  .brand<"LinkId">()
+  .openapi({
+    param: { name: "linkId", in: "path" },
+  });
+
+const DependencyVersionIdParamSchema = z
+  .string()
+  .min(1)
+  .brand<"DependencyVersionId">()
+  .openapi({
+    param: { name: "dependencyVersionId", in: "path" },
+  });
+
+const ResourceParamSchema = z.object({
+  resourceId: ResourceIdParamSchema,
 });
 
 const ResourceLinkParamSchema = z.object({
-  resourceId: ResourceIdSchema.openapi({
-    param: { name: "resourceId", in: "path" },
-  }),
-  linkId: LinkIdSchema.openapi({
-    param: { name: "linkId", in: "path" },
-  }),
+  resourceId: ResourceIdParamSchema,
+  linkId: LinkIdParamSchema,
 });
 
 const DependencyVersionParamSchema = z.object({
-  dependencyVersionId: DependencyVersionIdSchema.openapi({
-    param: { name: "dependencyVersionId", in: "path" },
-  }),
+  dependencyVersionId: DependencyVersionIdParamSchema,
 });
 
 const CreateLinkBodySchema = z.object({

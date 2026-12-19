@@ -1,4 +1,14 @@
-import format from "pg-format";
+import { PgDialect } from "drizzle-orm/pg-core";
+
+const pgDialect = new PgDialect();
+
+function quoteIdent(name: string): string {
+  return pgDialect.escapeName(name);
+}
+
+function quoteLiteral(value: string): string {
+  return pgDialect.escapeString(value);
+}
 
 export interface ResolvedSchemaConfig {
   entitlementSchema: string;
@@ -16,8 +26,8 @@ function buildPublicProjectionFunctionSql(
   cfg: ResolvedSchemaConfig,
   options?: FunctionReplacementOptions,
 ): string {
-  const ent = format.ident(cfg.entitlementSchema);
-  const pub = format.ident(cfg.publicationSchema);
+  const ent = quoteIdent(cfg.entitlementSchema);
+  const pub = quoteIdent(cfg.publicationSchema);
 
   let markerLine = "";
   if (options?.commentMarker !== undefined) {
@@ -73,8 +83,8 @@ $$;`;
  * standalone bootstrapping and tests.
  */
 export function buildTablesDdl(cfg: ResolvedSchemaConfig): string {
-  const ent = format.ident(cfg.entitlementSchema);
-  const pub = format.ident(cfg.publicationSchema);
+  const ent = quoteIdent(cfg.entitlementSchema);
+  const pub = quoteIdent(cfg.publicationSchema);
 
   return `
 CREATE SCHEMA IF NOT EXISTS ${ent};
@@ -145,14 +155,14 @@ CREATE TABLE IF NOT EXISTS ${pub}.publications (
  * so `SET LOCAL ROLE` and the temporary `GRANT`/`REVOKE` bracket are atomic.
  */
 export function buildSecurityDdl(cfg: ResolvedSchemaConfig): string {
-  const ent = format.ident(cfg.entitlementSchema);
-  const pub = format.ident(cfg.publicationSchema);
-  const definer = format.ident(cfg.definerRole);
-  const viewer = format.ident(cfg.viewerRole);
+  const ent = quoteIdent(cfg.entitlementSchema);
+  const pub = quoteIdent(cfg.publicationSchema);
+  const definer = quoteIdent(cfg.definerRole);
+  const viewer = quoteIdent(cfg.viewerRole);
 
-  const pubLit = format.literal(cfg.publicationSchema);
-  const definerLit = format.literal(cfg.definerRole);
-  const viewerLit = format.literal(cfg.viewerRole);
+  const pubLit = quoteLiteral(cfg.publicationSchema);
+  const definerLit = quoteLiteral(cfg.definerRole);
+  const viewerLit = quoteLiteral(cfg.viewerRole);
 
   return `
 -- 1. Roles (idempotent, least privilege, no RLS bypass, no inheritance)
@@ -234,8 +244,8 @@ export function buildFollowOnReplacementDdl(
   cfg: ResolvedSchemaConfig,
   options?: FunctionReplacementOptions,
 ): string {
-  const pub = format.ident(cfg.publicationSchema);
-  const definer = format.ident(cfg.definerRole);
+  const pub = quoteIdent(cfg.publicationSchema);
+  const definer = quoteIdent(cfg.definerRole);
 
   return `
 GRANT CREATE ON SCHEMA ${pub} TO ${definer};

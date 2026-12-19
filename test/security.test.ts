@@ -1,9 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { PostgresError } from "pg-error-enum";
-import format from "pg-format";
 import postgres from "postgres";
+
+const pgDialect = new PgDialect();
 
 import {
   assertSecurityBoundary,
@@ -46,7 +48,7 @@ let viewerUrl = "";
 beforeAll(async () => {
   container = await new PostgreSqlContainer("postgres:16-alpine").start();
   const rootUrl = container.getConnectionUri();
-  const dbIdent = format.ident(container.getDatabase());
+  const dbIdent = pgDialect.escapeName(container.getDatabase());
 
   const migratorRole = "exequatur_migrator";
   const migratorPassword = "migrator_test_password";
@@ -56,10 +58,10 @@ beforeAll(async () => {
   const rootSql = postgres(rootUrl, { max: 1 });
   try {
     await rootSql.unsafe(`
-      CREATE ROLE ${format.ident(migratorRole)}
-        LOGIN PASSWORD ${format.literal(migratorPassword)}
+      CREATE ROLE ${pgDialect.escapeName(migratorRole)}
+        LOGIN PASSWORD ${pgDialect.escapeString(migratorPassword)}
         NOSUPERUSER CREATEROLE NOCREATEDB NOINHERIT NOBYPASSRLS;
-      GRANT CREATE ON DATABASE ${dbIdent} TO ${format.ident(migratorRole)};
+      GRANT CREATE ON DATABASE ${dbIdent} TO ${pgDialect.escapeName(migratorRole)};
     `);
   } finally {
     await rootSql.end({ timeout: 5 });
@@ -83,7 +85,7 @@ beforeAll(async () => {
 
     // Migrator holds PG16 bootstrap ADMIN OPTION on viewerRole, so ALTER ROLE works without superuser
     await migratorSql.unsafe(
-      `ALTER ROLE ${format.ident(schema.config.viewerRole)} WITH PASSWORD ${format.literal(viewerPassword)}`,
+      `ALTER ROLE ${pgDialect.escapeName(schema.config.viewerRole)} WITH PASSWORD ${pgDialect.escapeString(viewerPassword)}`,
     );
   } finally {
     await migratorSql.end({ timeout: 5 });
@@ -115,8 +117,8 @@ describe("PG16 NOSUPERUSER CREATEROLE follow-on replacement lifecycle", () => {
       definerRole,
       viewerRole,
     } = schema.config;
-    const pubIdent = format.ident(pub);
-    const entIdent = format.ident(ent);
+    const pubIdent = pgDialect.escapeName(pub);
+    const entIdent = pgDialect.escapeName(ent);
     const fnSignature = `${pubIdent}.get_public_projection(text)`;
 
     try {
@@ -239,7 +241,7 @@ describe("PG16 NOSUPERUSER CREATEROLE follow-on replacement lifecycle", () => {
 
         let setRoleErr: unknown;
         try {
-          await migratorSql.unsafe(`SET ROLE ${format.ident(definerRole)}`);
+          await migratorSql.unsafe(`SET ROLE ${pgDialect.escapeName(definerRole)}`);
         } catch (err) {
           setRoleErr = err;
         } finally {
@@ -290,7 +292,7 @@ describe("@gavmor/exequatur/audit read-only security boundary verifier", () => {
       expect(wrongViewer.findings.some((f) => f.check === "viewer.live_deny")).toBe(true);
 
       // 3. Detects RLS drift on version_dependency_refs and throws ExequaturAuditError
-      const refsTable = `${format.ident(schema.config.publicationSchema)}.version_dependency_refs`;
+      const refsTable = `${pgDialect.escapeName(schema.config.publicationSchema)}.version_dependency_refs`;
       await migratorSql.unsafe(`ALTER TABLE ${refsTable} ENABLE ROW LEVEL SECURITY`);
       try {
         let caught: unknown;
@@ -312,9 +314,9 @@ describe("@gavmor/exequatur/audit read-only security boundary verifier", () => {
       }
 
       // 4. Detects accidental table grant drift to viewerRole
-      const versionsTable = `${format.ident(schema.config.publicationSchema)}.resource_versions`;
+      const versionsTable = `${pgDialect.escapeName(schema.config.publicationSchema)}.resource_versions`;
       await migratorSql.unsafe(
-        `GRANT SELECT ON ${versionsTable} TO ${format.ident(schema.config.viewerRole)}`,
+        `GRANT SELECT ON ${versionsTable} TO ${pgDialect.escapeName(schema.config.viewerRole)}`,
       );
       try {
         const grantDrift = await auditSecurityBoundary({
@@ -327,7 +329,7 @@ describe("@gavmor/exequatur/audit read-only security boundary verifier", () => {
         expect(grantDrift.findings.some((f) => f.check === "viewer.live_deny")).toBe(true);
       } finally {
         await migratorSql.unsafe(
-          `REVOKE SELECT ON ${versionsTable} FROM ${format.ident(schema.config.viewerRole)}`,
+          `REVOKE SELECT ON ${versionsTable} FROM ${pgDialect.escapeName(schema.config.viewerRole)}`,
         );
       }
 

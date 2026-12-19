@@ -17,6 +17,7 @@ import {
   type ExequaturError,
   type OwnerId,
   type ResourceId,
+  type VersionId,
 } from "../types.js";
 import { createExequaturWriter, type PgDbOrTx } from "../writer/index.js";
 import { hashBearerToken } from "./public.js";
@@ -25,13 +26,26 @@ export function mintBearerToken(): string {
   return randomBytes(32).toString("base64url");
 }
 
-export type DependencyVerificationResult =
-  | { ok: true; dependencyVersionIds: DependencyVersionId[] }
+export type DependencyResolutionResult =
+  | readonly DependencyVersionId[]
+  | { ok: true; dependencyVersionIds: readonly DependencyVersionId[] }
   | {
       ok: false;
       status: ContentfulStatusCode;
       body: Record<string, unknown>;
     };
+
+class DependencyResolutionAbortError extends Error {
+  readonly status: ContentfulStatusCode;
+  readonly body: Record<string, unknown>;
+
+  constructor(status: ContentfulStatusCode, body: Record<string, unknown>) {
+    super("dependency_resolution_rejected");
+    this.name = "DependencyResolutionAbortError";
+    this.status = status;
+    this.body = body;
+  }
+}
 
 export interface AdminRoutesOptions<
   TEnv extends Env = Env,
@@ -45,14 +59,28 @@ export interface AdminRoutesOptions<
   withAppDb: <T>(c: Context<TEnv>, run: (appDb: PgDbOrTx) => PromiseLike<T>) => PromiseLike<T>;
   /** Resolves the authenticated session owner ID, or null/undefined to trigger 401. */
   getOwnerId: (c: Context<TEnv>) => string | null | undefined | Promise<string | null | undefined>;
-  /** Optional host hook to validate/derive dependency references against the host catalog. */
-  verifyDependencies?: (input: {
-    c: Context<TEnv>;
-    ownerId: OwnerId;
-    resourceId: ResourceId;
-    payload: TPayload;
-    dependencyVersionIds: DependencyVersionId[];
-  }) => DependencyVerificationResult | Promise<DependencyVerificationResult>;
+  /**
+   * Required fail-closed host hook that authoritatively resolves dependency
+   * version IDs from `payload` and the host catalog. Invoked inside
+   * `writer.saveVersion`'s transaction immediately after `lockActiveResource`
+   * and the head CAS check.
+   *
+   * Hosts without dependencies must explicitly pass `() => []`.
+   *
+   * Atomicity note: resolution is atomic with version persistence (eliminating
+   * TOCTOU drift) **only** when the host dependency catalog lives in the same
+   * PostgreSQL database and is queried through the provided `tx`.
+   */
+  resolveDependencies: (
+    tx: PgDbOrTx,
+    ctx: {
+      c: Context<TEnv>;
+      ownerId: OwnerId;
+      resourceId: ResourceId;
+      headVersionId: VersionId;
+      payload: TPayload;
+    },
+  ) => DependencyResolutionResult | Promise<DependencyResolutionResult>;
   /** Route segment for resource endpoints (e.g. `'resources'`). Defaults to `'resources'`. */
   resourceSegment?: string;
   /** Route segment for dependency endpoints. Defaults to `'dependencies'`. */
@@ -98,6 +126,10 @@ export function createAdminRoutes<
   TPayload = unknown,
   TProjection = unknown,
 >(opts: AdminRoutesOptions<TEnv, TPayload, TProjection>): Hono<TEnv> {
+  if (typeof opts.resolveDependencies !== "function") {
+    throw new TypeError("createAdminRoutes requires a resolveDependencies callback");
+  }
+
   const writer = createExequaturWriter({
     schema: opts.schema,
     projectionSchema: opts.projectionSchema,
@@ -113,7 +145,6 @@ export function createAdminRoutes<
     expectedHeadVersionId: VersionIdSchema,
     newVersionId: VersionIdSchema.optional(),
     payload: opts.payloadSchema,
-    dependencyVersionIds: z.array(DependencyVersionIdSchema).default([]),
   });
 
   const CreateLinkBodySchema = z.object({
@@ -129,6 +160,7 @@ export function createAdminRoutes<
 
   const RedistributionBodySchema = z.object({
     enabled: z.boolean(),
+    disclosureAccepted: z.boolean().default(false),
   });
 
   async function requireOwner(c: Context<TEnv>): Promise<OwnerId | Response> {
@@ -156,36 +188,43 @@ export function createAdminRoutes<
         const { resourceId } = c.req.valid("param");
         const body = c.req.valid("json");
 
-        let depIds = body.dependencyVersionIds;
-        if (opts.verifyDependencies) {
-          const verified = await opts.verifyDependencies({
-            c: ctx,
-            ownerId: ownerOrRes,
-            resourceId,
-            payload: body.payload,
-            dependencyVersionIds: depIds,
-          });
-          if (!verified.ok) {
-            return c.json(verified.body, verified.status);
+        try {
+          const result = await opts.withAppDb(ctx, (appDb) =>
+            writer.saveVersion(appDb, {
+              ownerId: ownerOrRes,
+              resourceId,
+              expectedHeadVersionId: body.expectedHeadVersionId,
+              newVersionId: body.newVersionId ?? VersionIdSchema.parse(crypto.randomUUID()),
+              payload: body.payload,
+              resolveDependencies: async (tx, saveCtx) => {
+                const resolved = await opts.resolveDependencies(tx, {
+                  ...saveCtx,
+                  c: ctx,
+                });
+                if (Array.isArray(resolved)) {
+                  return resolved;
+                }
+                if ("ok" in resolved) {
+                  if (!resolved.ok) {
+                    throw new DependencyResolutionAbortError(resolved.status, resolved.body);
+                  }
+                  return resolved.dependencyVersionIds;
+                }
+                return resolved;
+              },
+            }),
+          );
+
+          return result.match(
+            (saved) => c.json(saved, 201),
+            (err) => mapExequaturError(c, err),
+          );
+        } catch (err) {
+          if (err instanceof DependencyResolutionAbortError) {
+            return c.json(err.body, err.status);
           }
-          depIds = verified.dependencyVersionIds;
+          throw err;
         }
-
-        const result = await opts.withAppDb(ctx, (appDb) =>
-          writer.saveVersion(appDb, {
-            ownerId: ownerOrRes,
-            resourceId,
-            expectedHeadVersionId: body.expectedHeadVersionId,
-            newVersionId: body.newVersionId ?? VersionIdSchema.parse(crypto.randomUUID()),
-            payload: body.payload,
-            dependencyVersionIds: depIds,
-          }),
-        );
-
-        return result.match(
-          (saved) => c.json(saved, 201),
-          (err) => mapExequaturError(c, err),
-        );
       },
     )
     // 2. Create a public link (mint plaintext token once, return with no-store)
@@ -303,7 +342,11 @@ export function createAdminRoutes<
         if (ownerOrRes instanceof Response) return ownerOrRes;
 
         const { dependencyVersionId } = c.req.valid("param");
-        const { enabled } = c.req.valid("json");
+        const { enabled, disclosureAccepted } = c.req.valid("json");
+
+        if (!disclosureAccepted) {
+          return mapExequaturError(c, { type: "disclosure_required" });
+        }
 
         const result = await opts.withAppDb(ctx, (appDb) =>
           writer.setDependencyRedistribution(appDb, {

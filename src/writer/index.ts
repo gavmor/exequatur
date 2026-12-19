@@ -64,6 +64,49 @@ export interface ExequaturWriterConfig<TPayload, TProjection> {
   allowVersionRollback?: boolean;
 }
 
+export interface ResolveDependenciesContext<TPayload> {
+  ownerId: OwnerId;
+  resourceId: ResourceId;
+  headVersionId: VersionId;
+  payload: TPayload;
+}
+
+/**
+ * Resolves authoritative dependency version IDs inside `saveVersion`'s
+ * transaction immediately after `lockActiveResource` and the head CAS check.
+ *
+ * Atomicity note: this eliminates TOCTOU drift between dependency lookup and
+ * `version_dependency_refs` persistence **only** when the host dependency
+ * catalog lives in the same PostgreSQL database and is queried through `tx`.
+ */
+export type ResolveDependenciesFn<TPayload> = (
+  tx: PgDbOrTx,
+  ctx: ResolveDependenciesContext<TPayload>,
+) => readonly DependencyVersionId[] | Promise<readonly DependencyVersionId[]>;
+
+export type SaveVersionInput<TPayload> = {
+  ownerId: OwnerId;
+  resourceId: ResourceId;
+  expectedHeadVersionId: VersionId;
+  newVersionId: VersionId;
+  payload: TPayload;
+} & (
+  | {
+      /**
+       * Resolves dependency version IDs inside `saveVersion`'s transaction
+       * after `lockActiveResource` and the head CAS check. Atomic with version
+       * persistence only when the catalog lives in the same Postgres database
+       * and is queried via `tx`.
+       */
+      resolveDependencies: ResolveDependenciesFn<TPayload>;
+      dependencyVersionIds?: never;
+    }
+  | {
+      dependencyVersionIds: readonly DependencyVersionId[];
+      resolveDependencies?: never;
+    }
+);
+
 export function createExequaturWriter<TPayload, TProjection>(
   config: ExequaturWriterConfig<TPayload, TProjection>,
 ) {
@@ -138,17 +181,8 @@ export function createExequaturWriter<TPayload, TProjection>(
 
     saveVersion(
       db: PgDbOrTx,
-      input: {
-        ownerId: OwnerId;
-        resourceId: ResourceId;
-        expectedHeadVersionId: VersionId;
-        newVersionId: VersionId;
-        payload: TPayload;
-        dependencyVersionIds: DependencyVersionId[];
-      },
+      input: SaveVersionInput<TPayload>,
     ): ResultAsync<{ versionId: VersionId; createdAt: Date }, ExequaturError> {
-      const uniqueDepIds = [...new Set(input.dependencyVersionIds)];
-
       return new ResultAsync(
         Promise.resolve().then(() => {
           const publicProjection = projectionSchema.parse(input.payload);
@@ -164,6 +198,16 @@ export function createExequaturWriter<TPayload, TProjection>(
                 reason: "stale_head",
               });
             }
+
+            const resolvedDepIds = input.resolveDependencies
+              ? await input.resolveDependencies(tx, {
+                  ownerId: input.ownerId,
+                  resourceId: input.resourceId,
+                  headVersionId: resource.headVersionId as VersionId,
+                  payload: input.payload,
+                })
+              : input.dependencyVersionIds;
+            const uniqueDepIds = [...new Set(resolvedDepIds)];
 
             const [inserted] = await tx
               .insert(resourceVersions)

@@ -41,7 +41,7 @@
     "build": "rm -rf dist && bun build ./src/schema/index.ts ./src/writer/index.ts ./src/reader/index.ts ./src/audit/index.ts ./src/hono/index.ts --outdir=dist --root=src --format=esm --packages=external --splitting --sourcemap=linked && bunx tsc -p tsconfig.build.json",
     "prepublishOnly": "bun run build",
     "typecheck": "bun check",
-    "test:unit": "bun test test/contract.test.ts test/edge-cases.test.ts test/reader.test.ts test/release.test.ts test/hono.test.ts",
+    "test:unit": "bun test test/contract.test.ts test/edge-cases.test.ts test/reader.test.ts test/release.test.ts test/hono.test.ts test/workerd.test.ts",
     "test:pg": "bun test test/security.test.ts",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
@@ -51,15 +51,13 @@
     "prepare": "lefthook install"
   },
   "dependencies": {
-    "pg-error-enum": "^2.1.0",
-    "pg-format": "^1.0.4"
+    "pg-error-enum": "^2.1.0"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.3",
     "@hono/zod-validator": "^0.9.1",
     "@testcontainers/postgresql": "^12.2.3",
     "@types/bun": "latest",
-    "@types/pg-format": "^1.0.5",
     "drizzle-orm": "^0.45.4",
     "fast-check": "^5.0.1",
     "hono": "^5.0.3",

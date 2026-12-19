@@ -3,6 +3,6 @@ export {
   mapExequaturError,
   mintBearerToken,
   type AdminRoutesOptions,
-  type DependencyVerificationResult,
+  type DependencyResolutionResult,
 } from "./admin.js";
 export { createPublicRoutes, hashBearerToken, type PublicRoutesOptions } from "./public.js";

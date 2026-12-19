@@ -20,13 +20,13 @@ bun add @gavmor/exequatur drizzle-orm neverthrow zod
 
 ## Subpath Exports
 
-There is intentionally no root `"."` barrel export so public-read workers can import `./reader` without pulling in the writer, `pg-format`, or privileged schema tables:
+There is intentionally no root `"."` barrel export so public-read workers can import `./reader` without pulling in the writer or privileged schema tables. All five runtime subpaths bundle cleanly for `workerd` (Cloudflare Workers) without CJS/`__dirname` hazards:
 
-- `@gavmor/exequatur/schema` — Drizzle schemas/tables (`entitlement`, `publication`) and idempotent PG16+ `generateSecurityDdl()` / `generateFunctionReplacementDdl()` (deferrable composite FKs, least-privilege roles, column-scoped grants, and `get_public_projection(text)` with `SET search_path = ''` and `SET row_security = off`).
-- `@gavmor/exequatur/writer` — Transactional mutations (`saveVersion`, `createPublicLink`, `updatePublicLinkToNewest`, `updatePublicLinkToVersion`, `revokePublicLink`, `setDependencyRedistribution`) returning `neverthrow` `ResultAsync` values and enforcing the global lock DAG (`resources` → `public_links` → `dependency_versions ORDER BY id FOR SHARE`).
+- `@gavmor/exequatur/schema` — Drizzle schemas/tables (`entitlement`, `publication`) and idempotent PG16+ `generateSecurityDdl()` / `generateFunctionReplacementDdl()` (deferrable composite FKs, least-privilege roles, column-scoped grants, and `get_public_projection(text)` with `SET search_path = ''` and `SET row_security = off`), using Drizzle's `PgDialect` for identifier/literal quoting.
+- `@gavmor/exequatur/writer` — Transactional mutations (`saveVersion`, `createPublicLink`, `updatePublicLinkToNewest`, `updatePublicLinkToHead`, `updatePublicLinkToVersion`, `revokePublicLink`, `setDependencyRedistribution`) returning `neverthrow` `ResultAsync` values and enforcing the global lock DAG (`resources` → `public_links` → `dependency_versions ORDER BY id FOR SHARE`). `saveVersion` accepts an in-transaction `resolveDependencies(tx, ...)` callback invoked after `lockActiveResource` and head CAS (atomic against TOCTOU drift only when the host dependency catalog lives in the same Postgres database and is queried via `tx`).
 - `@gavmor/exequatur/reader` — Capability-bound `createExequaturReader()` calling `get_public_projection($1)` on a dedicated, least-privilege `public_viewer` connection.
 - `@gavmor/exequatur/audit` — Framework-agnostic, 100% read-only `auditSecurityBoundary()` and `assertSecurityBoundary()` for host migration CI tests and pre-cutover staging verification (checks role flags/memberships, function metadata & ACLs, definer payload isolation, RLS posture, composite FKs, and optional live `viewerDb` probing).
-- `@gavmor/exequatur/hono` — Optional Hono route factories (`createPublicRoutes` and `createAdminRoutes`), bearer token minting/hashing (`mintBearerToken`, `hashBearerToken`), uniform `Cache-Control: no-store` 404 responses, and `mapExequaturError()`. Keeps `hono` and `@hono/zod-validator` as optional peer dependencies.
+- `@gavmor/exequatur/hono` — Optional Hono route factories (`createPublicRoutes` and `createAdminRoutes`), bearer token minting/hashing (`mintBearerToken`, `hashBearerToken`), uniform `Cache-Control: no-store` 404 responses, and `mapExequaturError()`. Keeps `hono` and `@hono/zod-validator` as optional peer dependencies. `createAdminRoutes` fails closed by requiring `resolveDependencies(tx, ...)` (hosts without dependencies pass `() => []`), omitting `dependencyVersionIds` from the `POST .../versions` body, and requiring `disclosureAccepted: true` on `PATCH .../redistribution` for both enable and disable (`422 disclosure_required`).
 
 ## Usage
 
@@ -106,7 +106,10 @@ app.route(
     projectionSchema: PublicProjectionSchema,
     withAppDb: (c, run) => withHyperdriveDb(c, c.env.APP_HYPERDRIVE, run),
     getOwnerId: (c) => resolveSessionUser(c)?.id,
-    verifyDependencies: verifyHostDependencies,
+    // Required fail-closed resolver running inside saveVersion's tx after lockActiveResource.
+    // Atomic against TOCTOU drift only when the catalog lives in the same Postgres and uses `tx`.
+    // Hosts without dependencies explicitly pass `() => []`.
+    resolveDependencies: (tx, ctx) => resolveHostDependencies(tx, ctx),
   }),
 );
 ```
@@ -132,6 +135,6 @@ bun run typecheck   # bun check (TypeScript 7)
 bun run lint        # oxlint
 bun run fmt         # oxfmt
 bun run verify      # typecheck + lint + fmt:check + build
-bun run test:unit   # PGlite contract suite + fast-check stateful invariants + edge cases
+bun run test:unit   # PGlite contract suite + fast-check invariants + edge cases + Hono + workerd bundle checks
 bun run test:pg     # Real Postgres 16 security gate + PG16 CREATEROLE lifecycle + audit tests
 ```

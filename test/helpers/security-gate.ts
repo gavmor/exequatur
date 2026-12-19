@@ -1,10 +1,12 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { PostgresError } from "pg-error-enum";
-import format from "pg-format";
 import postgres from "postgres";
 import { z } from "zod";
+
+const pgDialect = new PgDialect();
 
 import { createExequaturReader } from "../../src/reader/index.js";
 import type { ExequaturSchema } from "../../src/schema/index.js";
@@ -323,9 +325,9 @@ export function registerPostgresSecurityGate(opts: PostgresSecurityGateOptions):
         }[]
       >`
         SELECT
-          has_column_privilege(${definerRole}, ${`${format.ident(pub)}.resource_versions`}, 'payload', 'SELECT')
+          has_column_privilege(${definerRole}, ${`${pgDialect.escapeName(pub)}.resource_versions`}, 'payload', 'SELECT')
             AS can_read_payload,
-          has_column_privilege(${definerRole}, ${`${format.ident(pub)}.resource_versions`}, 'public_projection', 'SELECT')
+          has_column_privilege(${definerRole}, ${`${pgDialect.escapeName(pub)}.resource_versions`}, 'public_projection', 'SELECT')
             AS can_read_projection
       `;
       expect(privs).toEqual({
@@ -334,7 +336,7 @@ export function registerPostgresSecurityGate(opts: PostgresSecurityGateOptions):
       });
 
       const rawRows = await viewerSql.unsafe(
-        `SELECT * FROM ${format.ident(pub)}.get_public_projection($1)`,
+        `SELECT * FROM ${pgDialect.escapeName(pub)}.get_public_projection($1)`,
         ["hash-1"],
       );
       expect(rawRows).toHaveLength(1);
@@ -351,8 +353,8 @@ export function registerPostgresSecurityGate(opts: PostgresSecurityGateOptions):
     test("7.17: gives definer full ref visibility, fails closed (42501) if RLS is enabled on refs or entitlements, and blocks dangling FKs", async () => {
       await seedBaseFixture({ redistributionEnabled: true });
 
-      const refsTable = `${format.ident(pub)}.version_dependency_refs`;
-      const depsTable = `${format.ident(ent)}.dependency_versions`;
+      const refsTable = `${pgDialect.escapeName(pub)}.version_dependency_refs`;
+      const depsTable = `${pgDialect.escapeName(ent)}.dependency_versions`;
 
       // 1. Confirm RLS is off on both tables and definer holds column SELECT on refs
       const rlsRows = await adminSql<{ relname: string; relrowsecurity: boolean }[]>`

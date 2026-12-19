@@ -1,10 +1,11 @@
 import { sql } from "drizzle-orm";
-import type { PgDatabase } from "drizzle-orm/pg-core";
+import { PgDialect, type PgDatabase } from "drizzle-orm/pg-core";
 import { PostgresError } from "pg-error-enum";
-import format from "pg-format";
 import { z } from "zod";
 
 import type { ExequaturSchemaConfig } from "../schema/index.js";
+
+const pgDialect = new PgDialect();
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type PgExecutor = Pick<PgDatabase<any, any, any>, "execute">;
@@ -107,8 +108,8 @@ export async function auditSecurityBoundary(
   const definerRole = opts.config?.definerRole ?? "public_read_definer";
   const viewerRole = opts.config?.viewerRole ?? "public_viewer";
 
-  const entIdent = format.ident(ent);
-  const pubIdent = format.ident(pub);
+  const entIdent = pgDialect.escapeName(ent);
+  const pubIdent = pgDialect.escapeName(pub);
   const fnSignature = `${pubIdent}.get_public_projection(text)`;
   const findings: AuditFinding[] = [];
 
@@ -376,7 +377,7 @@ export async function auditSecurityBoundary(
     // Smoke-check RPC execution with a synthetic hash (must succeed with 0 rows)
     try {
       await opts.viewerDb.execute(
-        sql`SELECT public_projection FROM ${sql.raw(pubIdent)}.get_public_projection(${"0".repeat(64)})`,
+        sql`SELECT public_projection FROM ${sql.identifier(pub)}.get_public_projection(${"0".repeat(64)})`,
       );
     } catch (err) {
       fail("viewer.live_rpc", `get_public_projection probe failed: ${String(err)}`);

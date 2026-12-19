@@ -1,14 +1,16 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
+import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/pglite";
 import { Hono } from "hono";
 import { z } from "zod";
 
 import { createAdminRoutes, createPublicRoutes } from "../src/hono/index.js";
-import { createExequaturSchema } from "../src/schema/index.js";
+import { createExequaturSchema, DependencyVersionIdSchema } from "../src/schema/index.js";
 
 const PayloadSchema = z.object({
   title: z.string().min(1),
+  refs: z.array(z.string().min(1)).default([]),
   provenance: z.object({ secret: z.string() }),
 });
 const ProjectionSchema = z.object({ title: z.string().min(1) });
@@ -84,6 +86,23 @@ describe("@gavmor/exequatur/hono — Case 7.13 & HTTP lifecycle", () => {
         projectionSchema: ProjectionSchema,
         withAppDb: (_c, run) => run(db),
         getOwnerId: (c) => c.req.header("x-test-user"),
+        resolveDependencies: async (tx, { payload }) => {
+          if (payload.refs.length === 0) return [];
+          const rows = await tx
+            .select({ id: schema.tables.dependencyVersions.id })
+            .from(schema.tables.dependencyVersions);
+          const known = new Set(rows.map((r) => r.id));
+          for (const ref of payload.refs) {
+            if (!known.has(ref)) {
+              return {
+                ok: false,
+                status: 422,
+                body: { error: "unknown_dependency_ref", ref },
+              };
+            }
+          }
+          return payload.refs.map((ref) => DependencyVersionIdSchema.parse(ref));
+        },
       }),
     );
   });
@@ -127,27 +146,28 @@ describe("@gavmor/exequatur/hono — Case 7.13 & HTTP lifecycle", () => {
     // 2. Unknown syntactically valid token
     const unknown = await snapshotResponse(await app.request(`/p/${"A".repeat(43)}`));
 
-    // 3. Entitlement-blocked (owner-b disables redistribution)
+    // 3. Entitlement-blocked (owner-b disables redistribution with disclosure)
     const disableRes = await app.request("/api/dependencies/versions/dep-v1/redistribution", {
       method: "PATCH",
       headers: {
         "content-type": "application/json",
         "x-test-user": "owner-b",
       },
-      body: JSON.stringify({ enabled: false }),
+      body: JSON.stringify({ enabled: false, disclosureAccepted: true }),
     });
     expect(disableRes.status).toBe(200);
     const blocked = await snapshotResponse(await app.request(`/p/${linkA.token}`));
 
     // Re-enable redistribution so linkA recovers while linkB is revoked
-    await app.request("/api/dependencies/versions/dep-v1/redistribution", {
+    const reenableRes = await app.request("/api/dependencies/versions/dep-v1/redistribution", {
       method: "PATCH",
       headers: {
         "content-type": "application/json",
         "x-test-user": "owner-b",
       },
-      body: JSON.stringify({ enabled: true }),
+      body: JSON.stringify({ enabled: true, disclosureAccepted: true }),
     });
+    expect(reenableRes.status).toBe(200);
     expect((await app.request(`/p/${linkA.token}`)).status).toBe(200);
 
     // 4. Revoked link
@@ -174,7 +194,77 @@ describe("@gavmor/exequatur/hono — Case 7.13 & HTTP lifecycle", () => {
     }
   });
 
-  test("enforces 401 auth, 422 disclosure, 409 CAS, PUT update-to-head, and host verifyDependencies hook", async () => {
+  test("requires disclosureAccepted on redistribution PATCH for both disable and enable", async () => {
+    // Disabling without disclosureAccepted -> 422 and state unchanged (still TRUE)
+    const disableOmitted = await app.request("/api/dependencies/versions/dep-v1/redistribution", {
+      method: "PATCH",
+      headers: { "content-type": "application/json", "x-test-user": "owner-b" },
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(disableOmitted.status).toBe(422);
+    expect(await disableOmitted.json()).toEqual({ error: "disclosure_required" });
+
+    const disableFalse = await app.request("/api/dependencies/versions/dep-v1/redistribution", {
+      method: "PATCH",
+      headers: { "content-type": "application/json", "x-test-user": "owner-b" },
+      body: JSON.stringify({ enabled: false, disclosureAccepted: false }),
+    });
+    expect(disableFalse.status).toBe(422);
+    expect(await disableFalse.json()).toEqual({ error: "disclosure_required" });
+
+    const [stillEnabled] = await db
+      .select({ enabled: schema.tables.dependencyVersions.redistributionEnabled })
+      .from(schema.tables.dependencyVersions)
+      .where(eq(schema.tables.dependencyVersions.id, "dep-v1"));
+    expect(stillEnabled?.enabled).toBe(true);
+
+    // Disable with disclosureAccepted: true -> 200
+    const disableOk = await app.request("/api/dependencies/versions/dep-v1/redistribution", {
+      method: "PATCH",
+      headers: { "content-type": "application/json", "x-test-user": "owner-b" },
+      body: JSON.stringify({ enabled: false, disclosureAccepted: true }),
+    });
+    expect(disableOk.status).toBe(200);
+
+    // Re-enabling without disclosureAccepted -> 422 and state unchanged (still FALSE)
+    const enableOmitted = await app.request("/api/dependencies/versions/dep-v1/redistribution", {
+      method: "PATCH",
+      headers: { "content-type": "application/json", "x-test-user": "owner-b" },
+      body: JSON.stringify({ enabled: true }),
+    });
+    expect(enableOmitted.status).toBe(422);
+    expect(await enableOmitted.json()).toEqual({ error: "disclosure_required" });
+
+    const enableFalse = await app.request("/api/dependencies/versions/dep-v1/redistribution", {
+      method: "PATCH",
+      headers: { "content-type": "application/json", "x-test-user": "owner-b" },
+      body: JSON.stringify({ enabled: true, disclosureAccepted: false }),
+    });
+    expect(enableFalse.status).toBe(422);
+    expect(await enableFalse.json()).toEqual({ error: "disclosure_required" });
+
+    const [stillDisabled] = await db
+      .select({ enabled: schema.tables.dependencyVersions.redistributionEnabled })
+      .from(schema.tables.dependencyVersions)
+      .where(eq(schema.tables.dependencyVersions.id, "dep-v1"));
+    expect(stillDisabled?.enabled).toBe(false);
+
+    // Re-enable with disclosureAccepted: true -> 200
+    const enableOk = await app.request("/api/dependencies/versions/dep-v1/redistribution", {
+      method: "PATCH",
+      headers: { "content-type": "application/json", "x-test-user": "owner-b" },
+      body: JSON.stringify({ enabled: true, disclosureAccepted: true }),
+    });
+    expect(enableOk.status).toBe(200);
+
+    const [reenabled] = await db
+      .select({ enabled: schema.tables.dependencyVersions.redistributionEnabled })
+      .from(schema.tables.dependencyVersions)
+      .where(eq(schema.tables.dependencyVersions.id, "dep-v1"));
+    expect(reenabled?.enabled).toBe(true);
+  });
+
+  test("enforces 401 auth, 422 disclosure, 409 CAS, PUT update-to-head, in-tx resolveDependencies, and fail-closed POST /versions", async () => {
     // Missing session -> 401
     const unauth = await app.request("/api/resources/res-1/public-links", {
       method: "POST",
@@ -198,7 +288,7 @@ describe("@gavmor/exequatur/hono — Case 7.13 & HTTP lifecycle", () => {
     expect(noDisclosure.status).toBe(422);
     expect(await noDisclosure.json()).toEqual({ error: "disclosure_required" });
 
-    // Create link on v1, save v2, and advance link to head via PUT
+    // Create link on v1, save v2 (with spoofed dependencyVersionIds: [] in body — must be ignored!), and advance link to head
     const created = (await (
       await app.request("/api/resources/res-1/public-links", {
         method: "POST",
@@ -213,11 +303,18 @@ describe("@gavmor/exequatur/hono — Case 7.13 & HTTP lifecycle", () => {
       body: JSON.stringify({
         expectedHeadVersionId: "v1",
         newVersionId: "v2",
-        payload: { title: "Public V2", provenance: { secret: "top-secret" } },
-        dependencyVersionIds: ["dep-v1"],
+        payload: { title: "Public V2", refs: ["dep-v1"], provenance: { secret: "top-secret" } },
+        dependencyVersionIds: [], // spoofed client field must be ignored
       }),
     });
     expect(savedV2.status).toBe(201);
+
+    // Authoritative dep-v1 ref was persisted from resolveDependencies, NOT client's []
+    const v2Refs = await db
+      .select({ depId: schema.tables.versionDependencyRefs.dependencyVersionId })
+      .from(schema.tables.versionDependencyRefs)
+      .where(eq(schema.tables.versionDependencyRefs.versionId, "v2"));
+    expect(v2Refs.map((r) => r.depId)).toEqual(["dep-v1"]);
 
     // Stale expectedPublicationId -> 409 conflict
     const stalePub = await app.request(`/api/resources/res-1/public-links/${created.linkId}`, {
@@ -246,8 +343,8 @@ describe("@gavmor/exequatur/hono — Case 7.13 & HTTP lifecycle", () => {
       title: "Public V2",
     });
 
-    // Custom verifyDependencies rejection short-circuits before writer runs, and custom resourceSegment works
-    const verifyDependencies = mock(() =>
+    // resolveDependencies rejection aborts inside tx, rolls back, and is NOT called on stale_head
+    const resolveDependencies = mock(() =>
       Promise.resolve({
         ok: false as const,
         status: 422 as const,
@@ -263,23 +360,84 @@ describe("@gavmor/exequatur/hono — Case 7.13 & HTTP lifecycle", () => {
         projectionSchema: ProjectionSchema,
         withAppDb: (_c, run) => run(db),
         getOwnerId: (c) => c.req.header("x-test-user"),
-        verifyDependencies,
+        resolveDependencies,
         resourceSegment: "artifacts",
       }),
     );
 
+    // Stale head fails BEFORE resolveDependencies runs (proves it runs after lockActiveResource + CAS)
+    const staleSave = await guardedApp.request("/api/artifacts/res-1/versions", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-test-user": "owner-a" },
+      body: JSON.stringify({
+        expectedHeadVersionId: "v1",
+        payload: { title: "Stale V3", refs: ["ghost-dep"], provenance: { secret: "s" } },
+      }),
+    });
+    expect(staleSave.status).toBe(409);
+    expect(resolveDependencies).not.toHaveBeenCalled();
+
+    // Matching head runs resolveDependencies inside tx; rejection returns 422 and commits nothing
     const saveRes = await guardedApp.request("/api/artifacts/res-1/versions", {
       method: "POST",
       headers: { "content-type": "application/json", "x-test-user": "owner-a" },
       body: JSON.stringify({
         expectedHeadVersionId: "v2",
-        payload: { title: "V3", provenance: { secret: "s" } },
-        dependencyVersionIds: ["ghost-dep"],
+        newVersionId: "v3-rejected",
+        payload: { title: "V3", refs: ["ghost-dep"], provenance: { secret: "s" } },
       }),
     });
 
-    expect(verifyDependencies).toHaveBeenCalledTimes(1);
+    expect(resolveDependencies).toHaveBeenCalledTimes(1);
     expect(saveRes.status).toBe(422);
     expect(await saveRes.json()).toEqual({ error: "unknown_dependency_ref" });
+    expect(
+      await db
+        .select()
+        .from(schema.tables.resourceVersions)
+        .where(eq(schema.tables.resourceVersions.id, "v3-rejected")),
+    ).toHaveLength(0);
+
+    // Hosts without dependencies pass `() => []`
+    const noDepApp = new Hono().route(
+      "/api",
+      createAdminRoutes({
+        schema,
+        payloadSchema: PayloadSchema,
+        projectionSchema: ProjectionSchema,
+        withAppDb: (_c, run) => run(db),
+        getOwnerId: (c) => c.req.header("x-test-user"),
+        resolveDependencies: () => [],
+      }),
+    );
+
+    const savedNoDeps = await noDepApp.request("/api/resources/res-1/versions", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-test-user": "owner-a" },
+      body: JSON.stringify({
+        expectedHeadVersionId: "v2",
+        newVersionId: "v3-nodeps",
+        payload: { title: "V3 No Deps", refs: [], provenance: { secret: "s" } },
+      }),
+    });
+    expect(savedNoDeps.status).toBe(201);
+    expect(
+      await db
+        .select()
+        .from(schema.tables.versionDependencyRefs)
+        .where(eq(schema.tables.versionDependencyRefs.versionId, "v3-nodeps")),
+    ).toHaveLength(0);
+
+    // Runtime fail-closed guard if untyped caller omits resolveDependencies
+    expect(() =>
+      // @ts-expect-error resolveDependencies is required
+      createAdminRoutes({
+        schema,
+        payloadSchema: PayloadSchema,
+        projectionSchema: ProjectionSchema,
+        withAppDb: (_c, run) => run(db),
+        getOwnerId: (c) => c.req.header("x-test-user"),
+      }),
+    ).toThrow(TypeError);
   });
 });

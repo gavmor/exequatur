@@ -26,6 +26,11 @@ jobs:
         with:
           bun-version: latest
 
+      - name: Setup Node for packaged ESM consumer tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
@@ -82,13 +87,8 @@ jobs:
         if: steps.plan.outputs.should_release == 'true' && steps.plan.outputs.needs_version_commit == 'true'
         run: bun run fmt
 
-      - name: Publish package to GitHub Packages
-        if: steps.plan.outputs.should_release == 'true'
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npm publish --provenance=false
-
-      - name: Commit version bump, tag, and push
+      - name: Commit release version locally before publish (for accurate gitHead)
+        id: commit
         if: steps.plan.outputs.should_release == 'true'
         run: |
           git config user.name "github-actions[bot]"
@@ -97,6 +97,26 @@ jobs:
           if [ "${{ steps.plan.outputs.needs_version_commit }}" = "true" ]; then
             git add package.json
             LEFTHOOK=0 git commit -m "chore(release): ${{ steps.plan.outputs.tag }} [skip ci]"
+          fi
+
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Working tree must be clean before npm publish so gitHead is exact" >&2
+            git status --short >&2
+            exit 1
+          fi
+
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish package to GitHub Packages
+        if: steps.plan.outputs.should_release == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm publish --provenance=false
+
+      - name: Push release commit and tag
+        if: steps.plan.outputs.should_release == 'true'
+        run: |
+          if [ "${{ steps.plan.outputs.needs_version_commit }}" = "true" ]; then
             git push origin HEAD:main
           fi
 
@@ -108,3 +128,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release create "${{ steps.plan.outputs.tag }}" --title "${{ steps.plan.outputs.tag }}" --generate-notes
+
+      - name: Verify published package version, gitHead, and integrity
+        if: steps.plan.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_VERSION: ${{ steps.plan.outputs.version }}
+          EXPECTED_SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          meta=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://npm.pkg.github.com/@gavmor%2fexequatur" | \
+            jq -e --arg v "$EXPECTED_VERSION" '.versions[$v] | {version, gitHead, integrity: .dist.integrity}')
+          echo "$meta"
+          actual_sha=$(echo "$meta" | jq -r '.gitHead')
+          actual_integrity=$(echo "$meta" | jq -r '.integrity')
+          test "$actual_sha" = "$EXPECTED_SHA"
+          test -n "$actual_integrity" && test "$actual_integrity" != "null"

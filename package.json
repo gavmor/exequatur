@@ -41,7 +41,7 @@
     "build": "rm -rf dist && bun build ./src/schema/index.ts ./src/writer/index.ts ./src/reader/index.ts ./src/audit/index.ts ./src/hono/index.ts --outdir=dist --root=src --format=esm --packages=external --splitting --sourcemap=linked && bunx tsc -p tsconfig.build.json",
     "prepublishOnly": "bun run build",
     "typecheck": "bun check",
-    "test:unit": "bun test test/contract.test.ts test/edge-cases.test.ts test/reader.test.ts test/release.test.ts test/hono.test.ts test/workerd.test.ts",
+    "test:unit": "bun test test/contract.test.ts test/edge-cases.test.ts test/reader.test.ts test/release.test.ts test/hono.test.ts test/openapi.test.ts test/workerd.test.ts test/packaged-esm.test.ts",
     "test:pg": "bun test test/security.test.ts",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
@@ -55,7 +55,7 @@
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.3",
-    "@hono/zod-validator": "^0.9.1",
+    "@hono/zod-openapi": "^1.6.4",
     "@testcontainers/postgresql": "^12.2.3",
     "@types/bun": "latest",
     "drizzle-orm": "^0.45.4",
@@ -70,14 +70,14 @@
     "zod": "^4.6.7"
   },
   "peerDependencies": {
-    "@hono/zod-validator": ">=0.4.0 <1.0.0",
+    "@hono/zod-openapi": "^1.6.0",
     "drizzle-orm": ">=0.38.0 <1.0.0",
-    "hono": ">=4.7.0",
+    "hono": ">=4.10.0",
     "neverthrow": "^8.0.0",
     "zod": ">=3.22.0 <5.0.0"
   },
   "peerDependenciesMeta": {
-    "@hono/zod-validator": {
+    "@hono/zod-openapi": {
       "optional": true
     },
     "hono": {

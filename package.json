@@ -20,13 +20,13 @@
       "types": "./dist/reader/index.d.ts",
       "import": "./dist/reader/index.js"
     },
-    "./testing": {
-      "types": "./dist/testing/index.d.ts",
-      "import": "./dist/testing/index.js"
+    "./audit": {
+      "types": "./dist/audit/index.d.ts",
+      "import": "./dist/audit/index.js"
     }
   },
   "scripts": {
-    "build": "rm -rf dist && bun build ./src/schema/index.ts ./src/writer/index.ts ./src/reader/index.ts ./src/testing/index.ts --outdir=dist --root=src --format=esm --packages=external --external=bun:test --splitting --sourcemap=linked && bunx tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && bun build ./src/schema/index.ts ./src/writer/index.ts ./src/reader/index.ts ./src/audit/index.ts --outdir=dist --root=src --format=esm --packages=external --splitting --sourcemap=linked && bunx tsc -p tsconfig.build.json",
     "typecheck": "bun check",
     "test:unit": "bun test test/contract.test.ts test/edge-cases.test.ts",
     "test:pg": "bun test test/security.test.ts",
@@ -38,6 +38,7 @@
     "prepare": "lefthook install"
   },
   "dependencies": {
+    "pg-error-enum": "^2.1.0",
     "pg-format": "^1.0.4"
   },
   "devDependencies": {
@@ -51,36 +52,13 @@
     "neverthrow": "^8.2.0",
     "oxfmt": "^0.83.0",
     "oxlint": "^1.98.0",
-    "pg-error-enum": "^2.1.0",
     "postgres": "^4.3.0",
     "typescript": "^7.1.2",
     "zod": "^4.6.7"
   },
   "peerDependencies": {
-    "@electric-sql/pglite": ">=0.2.0",
-    "@testcontainers/postgresql": ">=10.0.0",
     "drizzle-orm": ">=0.38.0 <1.0.0",
-    "fast-check": ">=3.23.0",
     "neverthrow": "^8.0.0",
-    "pg-error-enum": ">=2.0.0",
-    "postgres": ">=3.0.0",
     "zod": ">=3.22.0 <5.0.0"
-  },
-  "peerDependenciesMeta": {
-    "@electric-sql/pglite": {
-      "optional": true
-    },
-    "@testcontainers/postgresql": {
-      "optional": true
-    },
-    "fast-check": {
-      "optional": true
-    },
-    "pg-error-enum": {
-      "optional": true
-    },
-    "postgres": {
-      "optional": true
-    }
   }
 }

@@ -1,16 +1,22 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
+import { drizzle } from "drizzle-orm/postgres-js";
 import { PostgresError } from "pg-error-enum";
 import format from "pg-format";
 import postgres from "postgres";
 
+import {
+  assertSecurityBoundary,
+  auditSecurityBoundary,
+  ExequaturAuditError,
+} from "../src/audit/index.js";
 import { createExequaturSchema } from "../src/schema/index.js";
 import {
   GateProjectionSchema,
   registerPostgresSecurityGate,
   type GatePayload,
   type GateProjection,
-} from "../src/testing/index.js";
+} from "./helpers/security-gate.js";
 
 const schema = createExequaturSchema<GatePayload, GateProjection>();
 
@@ -250,6 +256,88 @@ describe("PG16 NOSUPERUSER CREATEROLE follow-on replacement lifecycle", () => {
         expect(rows[0]?.public_projection).toEqual({ title: "Public View" });
         expect(JSON.stringify(rows[0])).not.toContain("provenance");
       }
+    } finally {
+      await Promise.all([migratorSql.end({ timeout: 5 }), viewerSql.end({ timeout: 5 })]);
+    }
+  });
+});
+
+describe("@gavmor/exequatur/audit read-only security boundary verifier", () => {
+  test("passes cleanly on a properly migrated PG16 database and catches privilege, RLS, and connection-role drift", async () => {
+    const migratorSql = postgres(migratorUrl, { max: 2 });
+    const viewerSql = postgres(viewerUrl, { max: 2 });
+
+    try {
+      const adminDb = drizzle(migratorSql);
+      const viewerDb = drizzle(viewerSql);
+
+      // 1. Clean baseline passes assertSecurityBoundary (including live viewer probe + migrator cleanup)
+      await assertSecurityBoundary({
+        adminDb,
+        viewerDb,
+        config: schema.config,
+        migratorRole: "exequatur_migrator",
+      });
+
+      // 2. Detects wrong viewerDb role (e.g. host accidentally wired admin/migrator pool to public route)
+      const wrongViewer = await auditSecurityBoundary({
+        adminDb,
+        viewerDb: adminDb,
+        config: schema.config,
+      });
+      expect(wrongViewer.ok).toBe(false);
+      expect(wrongViewer.findings.some((f) => f.check === "viewer.connection_role")).toBe(true);
+      expect(wrongViewer.findings.some((f) => f.check === "viewer.live_deny")).toBe(true);
+
+      // 3. Detects RLS drift on version_dependency_refs and throws ExequaturAuditError
+      const refsTable = `${format.ident(schema.config.publicationSchema)}.version_dependency_refs`;
+      await migratorSql.unsafe(`ALTER TABLE ${refsTable} ENABLE ROW LEVEL SECURITY`);
+      try {
+        let caught: unknown;
+        try {
+          await assertSecurityBoundary({
+            adminDb,
+            viewerDb,
+            config: schema.config,
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(ExequaturAuditError);
+        const auditErr = caught as ExequaturAuditError;
+        expect(auditErr.findings.some((f) => f.check === "rls.posture")).toBe(true);
+        expect(auditErr.findings.some((f) => f.check === "viewer.live_rpc")).toBe(true);
+      } finally {
+        await migratorSql.unsafe(`ALTER TABLE ${refsTable} DISABLE ROW LEVEL SECURITY`);
+      }
+
+      // 4. Detects accidental table grant drift to viewerRole
+      const versionsTable = `${format.ident(schema.config.publicationSchema)}.resource_versions`;
+      await migratorSql.unsafe(
+        `GRANT SELECT ON ${versionsTable} TO ${format.ident(schema.config.viewerRole)}`,
+      );
+      try {
+        const grantDrift = await auditSecurityBoundary({
+          adminDb,
+          viewerDb,
+          config: schema.config,
+        });
+        expect(grantDrift.ok).toBe(false);
+        expect(grantDrift.findings.some((f) => f.check === "viewer.table_privs")).toBe(true);
+        expect(grantDrift.findings.some((f) => f.check === "viewer.live_deny")).toBe(true);
+      } finally {
+        await migratorSql.unsafe(
+          `REVOKE SELECT ON ${versionsTable} FROM ${format.ident(schema.config.viewerRole)}`,
+        );
+      }
+
+      // 5. Restored baseline passes again
+      await assertSecurityBoundary({
+        adminDb,
+        viewerDb,
+        config: schema.config,
+        migratorRole: "exequatur_migrator",
+      });
     } finally {
       await Promise.all([migratorSql.end({ timeout: 5 }), viewerSql.end({ timeout: 5 })]);
     }

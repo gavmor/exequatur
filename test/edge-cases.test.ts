@@ -4,6 +4,7 @@ import { drizzle } from "drizzle-orm/pglite";
 import { ResultAsync } from "neverthrow";
 import { z } from "zod";
 
+import { assertSecurityBoundary } from "../src/audit/index.js";
 import { createExequaturReader } from "../src/reader/index.js";
 import { createExequaturSchema } from "../src/schema/index.js";
 import {
@@ -70,6 +71,12 @@ describe("edge cases: mixed-case DDL, schema-free reader, fail-fast projectionSc
       });
       expect(await reader.getPublicProjection(db, "tok-1" as TokenHash)).toEqual({
         title: "Hello",
+      });
+
+      // Audit also works cleanly with mixed-case / hyphenated schema & role names
+      await assertSecurityBoundary({
+        adminDb: db,
+        config: schema.config,
       });
     } finally {
       await client.close();

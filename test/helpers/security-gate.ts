@@ -6,8 +6,8 @@ import format from "pg-format";
 import postgres from "postgres";
 import { z } from "zod";
 
-import { createExequaturReader } from "../reader/index.js";
-import type { ExequaturSchema } from "../schema/index.js";
+import { createExequaturReader } from "../../src/reader/index.js";
+import type { ExequaturSchema } from "../../src/schema/index.js";
 import type {
   DependencyVersionId,
   LinkId,
@@ -16,8 +16,8 @@ import type {
   ResourceId,
   TokenHash,
   VersionId,
-} from "../types.js";
-import { createExequaturWriter } from "../writer/index.js";
+} from "../../src/types.js";
+import { createExequaturWriter } from "../../src/writer/index.js";
 
 export interface GatePayload {
   title: string;

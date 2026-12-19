@@ -2,11 +2,8 @@ import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 
 import { createExequaturSchema } from "../src/schema/index.js";
-import {
-  registerContractSuite,
-  type GatePayload,
-  type GateProjection,
-} from "../src/testing/index.js";
+import { registerContractSuite } from "./helpers/contract.js";
+import type { GatePayload, GateProjection } from "./helpers/security-gate.js";
 
 const schema = createExequaturSchema<GatePayload, GateProjection>();
 

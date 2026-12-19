@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { eq, sql } from "drizzle-orm";
 import * as fc from "fast-check";
 
-import { createExequaturReader, type ExequaturReader } from "../reader/index.js";
-import type { ExequaturSchema } from "../schema/index.js";
+import { createExequaturReader, type ExequaturReader } from "../../src/reader/index.js";
+import type { ExequaturSchema } from "../../src/schema/index.js";
 import type {
   DependencyVersionId,
   ExequaturError,
@@ -13,8 +13,12 @@ import type {
   ResourceId,
   TokenHash,
   VersionId,
-} from "../types.js";
-import { createExequaturWriter, type ExequaturWriter, type PgDbOrTx } from "../writer/index.js";
+} from "../../src/types.js";
+import {
+  createExequaturWriter,
+  type ExequaturWriter,
+  type PgDbOrTx,
+} from "../../src/writer/index.js";
 import { GateProjectionSchema, type GatePayload, type GateProjection } from "./security-gate.js";
 
 export interface ContractSuiteOptions {
